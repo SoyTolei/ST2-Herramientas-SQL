@@ -1,4 +1,4 @@
-﻿namespace SBBackup;
+namespace SBBackup;
 
 partial class Form1
 {

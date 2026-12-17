@@ -19,23 +19,23 @@ public partial class Form1 : Form
     private TextBox _txtFolder = null!;
     private string _outputFolder = "";
     private Button _btnRun = null!;
-    private Button _btnSchedule = null!;
+
     private DataGridView _grid = null!;
     private OrangeProgressBar _progress = null!;
     private Label _lblProgressPct = null!;
     private Label _lblBackupStatus = null!;
+    private ProgressSession _progressSession = null!;
     private Label _lblConnStatus = null!;
-    private WheelSafeComboBox _cmbEmpresa = null!;
+    private DatabasePicker _empresaPicker = null!;
+    private TextBox _txtSearch = null!;
+    private Label _lblListCount = null!;
+    private Label _lblSelectionSummary = null!;
+    private readonly ToolTip _toolTip = new();
     private bool _suspendEmpresaFilter;
     private bool _pinningManager;
     private TableLayoutPanel? _rootLayout;
     private Panel? _gridShell;
     private CancellationTokenSource? _lifetimeCts;
-
-    private sealed record EmpresaOption(string? Code, string Label)
-    {
-        public override string ToString() => Label;
-    }
 
     public Form1()
     {
@@ -45,7 +45,6 @@ public partial class Form1 : Form
         _backup = new BackupCoordinator(_logService);
 
         InitializeComponent();
-        UiTheme.ApplyDpiAwareScaling(this);
         Ui.AppIcon.Apply(this);
         Text = "ST2 · Backup de bases";
         MinimumSize = new Size(880, 420);
@@ -66,6 +65,9 @@ public partial class Form1 : Form
             _lifetimeCts = null;
         };
         BuildUi();
+
+        // Autoescalado por DPI DESPUÉS de crear los controles (ver comentario en HomeForm).
+        UiTheme.ApplyDpiAwareScaling(this);
     }
 
     private void BuildUi()
@@ -94,11 +96,12 @@ public partial class Form1 : Form
         };
         var root = _rootLayout;
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 128f));
-        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 80f));    // empresa
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));    // lista de bases
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, UiTheme.CardSectionFixedHeight(40)));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 136f));
 
+        // Empresa: estado de conexión + selector con buscador (antes era una tarjeta de 128 px con un desplegable).
         var topBar = new TableLayoutPanel
         {
             AutoSize = false,
@@ -108,72 +111,76 @@ public partial class Form1 : Form
             BackColor = Color.Transparent,
             Margin = new Padding(0)
         };
-        topBar.RowStyles.Add(new RowStyle(SizeType.Absolute, 22f));
-        topBar.RowStyles.Add(new RowStyle(SizeType.Absolute, 70f));
+        // Sin ColumnStyle la columna única es AutoSize: se ensancha con el contenido y NO vuelve a
+        // achicarse cuando la ventana se reduce (el panel se salía por la derecha).
+        topBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+        topBar.RowStyles.Add(new RowStyle(SizeType.Absolute, 24f));
+        topBar.RowStyles.Add(new RowStyle(SizeType.Absolute, 48f));
 
         _lblConnStatus = UiTheme.CreateConnectionStatusLabel();
         topBar.Controls.Add(_lblConnStatus, 0, 0);
 
-        var empresaPanel = new Panel
+        var empresaRow = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
-            BackColor = UiTheme.EmpresaPanelBg,
-            Padding = new Padding(10, 8, 10, 8),
+            ColumnCount = 2,
+            RowCount = 1,
+            BackColor = Color.Transparent,
             Margin = Padding.Empty
         };
-        empresaPanel.Paint += (_, e) =>
+        empresaRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        empresaRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+        empresaRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+        empresaRow.Controls.Add(new Label
         {
-            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            var r = new Rectangle(0, 0, empresaPanel.Width - 1, empresaPanel.Height - 1);
-            if (r.Width <= 4)
-                return;
-            using var path = UiTheme.RoundedRectangle(r, 8);
-            using var fill = new SolidBrush(UiTheme.EmpresaPanelBg);
-            e.Graphics.FillPath(fill, path);
-            using var pen = new Pen(UiTheme.Border, 1f);
-            e.Graphics.DrawPath(pen, path);
-        };
-        var empresaLay = new TableLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            ColumnCount = 1,
-            RowCount = 2,
-            BackColor = Color.Transparent
-        };
-        empresaLay.RowStyles.Add(new RowStyle(SizeType.Absolute, 18f));
-        empresaLay.RowStyles.Add(new RowStyle(SizeType.Absolute, 32f));
-        empresaLay.Controls.Add(new Label
-        {
-            Text = "Seleccioná la empresa",
-            Dock = DockStyle.Fill,
-            TextAlign = ContentAlignment.BottomLeft,
+            Text = "Empresa",
+            AutoSize = true,
+            Anchor = AnchorStyles.Left,
+            Margin = new Padding(2, 0, 12, 0),
             ForeColor = UiTheme.TextMuted,
-            Font = UiTheme.UiFont(9.25f, FontStyle.Bold),
-            Padding = new Padding(2, 0, 0, 2)
+            Font = UiTheme.UiFont(9.75f, FontStyle.Bold),
+            UseCompatibleTextRendering = false
         }, 0, 0);
 
-        _cmbEmpresa = new WheelSafeComboBox
+        _empresaPicker = new DatabasePicker
         {
             Dock = DockStyle.Fill,
-            DropDownStyle = ComboBoxStyle.DropDownList,
-            Enabled = false
+            Enabled = false,
+            Margin = new Padding(0, 6, 0, 6),
+            PlaceholderText = "Todas las empresas",
+            ItemNoun = "empresas"
         };
-        UiTheme.StyleEmpresaCombo(_cmbEmpresa);
-        _cmbEmpresa.RedirectWheel = ScrollGridByWheel;
-        _cmbEmpresa.Items.Add(new EmpresaOption(null, "Todas"));
-        _cmbEmpresa.SelectedIndex = 0;
-        _cmbEmpresa.SelectedIndexChanged += (_, _) => ApplyRowVisibilityFilter();
-        empresaLay.Controls.Add(_cmbEmpresa, 0, 1);
-        empresaPanel.Controls.Add(empresaLay);
-        topBar.Controls.Add(empresaPanel, 0, 1);
-        root.Controls.Add(CardSection.CreateInlineBarFill(topBar), 0, 0);
+        _empresaPicker.SelectionChanged += (_, _) =>
+        {
+            if (!_suspendEmpresaFilter)
+                ApplyRowVisibilityFilter();
+        };
+        empresaRow.Controls.Add(_empresaPicker, 1, 0);
+        topBar.Controls.Add(empresaRow, 0, 1);
+        root.Controls.Add(topBar, 0, 0);
 
+        // Lista: barra de herramientas (buscar, contador, marcar/quitar visibles) + grilla.
         _grid = CreateDatabaseGrid();
         _gridShell = UiTheme.WrapGridFill(_grid);
         _grid.MouseEnter += (_, _) => _grid.Focus();
         _gridShell.MouseEnter += (_, _) => _grid.Focus();
-        var listOuter = CardSection.CreateFill("Selecciona las bases a respaldar:", _gridShell);
-        root.Controls.Add(listOuter, 0, 1);
+
+        var listContent = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 2,
+            BackColor = Color.Transparent,
+            Margin = Padding.Empty
+        };
+        listContent.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+        listContent.RowStyles.Add(new RowStyle(SizeType.Absolute, 46f));
+        listContent.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+        listContent.Controls.Add(BuildListToolbar(), 0, 0);
+        listContent.Controls.Add(_gridShell, 0, 1);
+        root.Controls.Add(
+            CardSection.CreateFill("Bases a respaldar  ·  clic en «Sí / No» para marcarlas", listContent),
+            0, 1);
 
         _outputFolder = OutputPathHelper.GetDefaultOutputDirectory();
         var folderPanel = new Panel
@@ -197,7 +204,9 @@ public partial class Form1 : Form
         };
         _txtFolder.GotFocus += (_, _) => _txtFolder.SelectAll();
         folderPanel.Controls.Add(_txtFolder);
-        root.Controls.Add(CardSection.CreateFixed("Carpeta destino de los Backups", folderPanel, 40), 0, 2);
+        root.Controls.Add(
+            CardSection.CreateFixed("Carpeta destino de los Backups  ·  se abre automáticamente al finalizar", folderPanel, 40),
+            0, 2);
 
         var bottom = new TableLayoutPanel
         {
@@ -207,81 +216,108 @@ public partial class Form1 : Form
             BackColor = UiTheme.AppBack,
             Margin = new Padding(0)
         };
-        bottom.RowStyles.Add(new RowStyle(SizeType.Absolute, 78f));
-        bottom.RowStyles.Add(new RowStyle(SizeType.Absolute, 58f));
+        bottom.RowStyles.Add(new RowStyle(SizeType.Absolute, 56f));
+        bottom.RowStyles.Add(new RowStyle(SizeType.Absolute, 80f));
 
         var actionHost = new Panel
         {
             Dock = DockStyle.Fill,
             BackColor = UiTheme.AppBack,
-            Padding = new Padding(0, 8, 0, 12)
+            Padding = new Padding(0, 8, 0, 6)
         };
-        var actionRow = new TableLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            ColumnCount = 3,
-            RowCount = 1,
-            BackColor = UiTheme.AppBack
-        };
-        actionRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        actionRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        actionRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
-        _btnRun = new RoundedActionButton { Text = "Realizar backup" };
+        _btnRun = new RoundedActionButton { Text = "Realizar backup", Dock = DockStyle.Left };
         UiTheme.StyleBackupButton(_btnRun);
-        _btnRun.Margin = new Padding(0, 4, 0, 4);
+        _btnRun.Margin = new Padding(0);
         _btnRun.Click += async (_, _) => await RunAsync().ConfigureAwait(true);
-        actionRow.Controls.Add(_btnRun, 0, 0);
-
-        _btnSchedule = new RoundedActionButton { Text = "Programar backups automáticos" };
-        UiTheme.StyleScheduleButton(_btnSchedule);
-        _btnSchedule.Click += (_, _) => OpenScheduleDialog();
-        actionRow.Controls.Add(_btnSchedule, 1, 0);
-
-        _lblBackupStatus = new Label
+        _lblSelectionSummary = new Label
         {
-            Text = "",
             Dock = DockStyle.Fill,
-            AutoEllipsis = true,
-            Margin = new Padding(14, 10, 0, 0),
             TextAlign = ContentAlignment.MiddleLeft,
+            AutoEllipsis = true,
+            Padding = new Padding(14, 0, 0, 0),
             ForeColor = UiTheme.TextMuted,
-            Font = UiTheme.UiFont(9.5f)
+            Font = UiTheme.UiFont(9.75f, FontStyle.Bold),
+            BackColor = Color.Transparent,
+            UseCompatibleTextRendering = false,
+            Text = ""
         };
-        actionRow.Controls.Add(_lblBackupStatus, 2, 0);
-        actionHost.Controls.Add(actionRow);
+        // el de relleno se agrega primero: el botón (Dock = Left) se acopla antes y el texto ocupa el resto
+        actionHost.Controls.Add(_lblSelectionSummary);
+        actionHost.Controls.Add(_btnRun);
         bottom.Controls.Add(actionHost, 0, 0);
 
-        var progShell = UiTheme.CreateProgressShell(out _progress, out _lblProgressPct);
+        // Panel de progreso: estado arriba (etapa, tamaños, tiempo) y barra abajo.
+        var progShell = UiTheme.CreateProgressPanel(out _progress, out _lblProgressPct, out _lblBackupStatus);
         progShell.Dock = DockStyle.Fill;
         bottom.Controls.Add(progShell, 0, 1);
+        _progressSession = new ProgressSession(_progress, _lblProgressPct, _lblBackupStatus);
+        FormClosed += (_, _) => _progressSession.Dispose();
         root.Controls.Add(bottom, 0, 3);
 
         shell.Controls.Add(root, 0, 1);
         Controls.Add(shell);
-        UiTheme.BindSubFormScreenSizing(this, 960, 680);
+        UiTheme.BindSubFormScreenSizing(this, 960, 740);
         Shown += async (_, _) => await LoadDatabasesAsync().ConfigureAwait(true);
     }
 
-    private void ScrollGridByWheel(MouseEventArgs e)
+    /// <summary>Buscar en la lista + contador + marcar/quitar visibles (antes solo estaban en el clic derecho).</summary>
+    private Control BuildListToolbar()
     {
-        if (_grid.Rows.Count == 0)
-            return;
-
-        var lines = Math.Max(1, SystemInformation.MouseWheelScrollLines);
-        var step = e.Delta > 0 ? -lines : lines;
-        var idx = _grid.FirstDisplayedScrollingRowIndex;
-        if (idx < 0)
-            idx = 0;
-
-        var next = Math.Clamp(idx + step, 0, _grid.Rows.Count - 1);
-        try
+        var bar = new TableLayoutPanel
         {
-            _grid.FirstDisplayedScrollingRowIndex = next;
-        }
-        catch (ArgumentOutOfRangeException)
+            Dock = DockStyle.Fill,
+            ColumnCount = 4,
+            RowCount = 1,
+            BackColor = UiTheme.Surface,
+            Padding = new Padding(6, 4, 6, 4),
+            Margin = Padding.Empty
+        };
+        bar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+        bar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        bar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        bar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        bar.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+
+        var searchHost = new Panel
         {
-            // filas ocultas / sin scroll
-        }
+            Dock = DockStyle.Fill,
+            BackColor = UiTheme.Surface,
+            Padding = new Padding(0, 6, 10, 6),
+            Margin = Padding.Empty
+        };
+        _txtSearch = new TextBox
+        {
+            Dock = DockStyle.Fill,
+            Font = UiTheme.UiFont(9.75f),
+            PlaceholderText = "Buscar en la lista: nombre, empresa o código…"
+        };
+        _txtSearch.TextChanged += (_, _) => ApplyRowVisibilityFilter();
+        searchHost.Controls.Add(_txtSearch);
+        bar.Controls.Add(searchHost, 0, 0);
+
+        _lblListCount = new Label
+        {
+            AutoSize = true,
+            Anchor = AnchorStyles.Left,
+            Margin = new Padding(0, 0, 12, 0),
+            ForeColor = UiTheme.TextMuted,
+            Font = UiTheme.UiFont(9.25f),
+            Text = "",
+            UseCompatibleTextRendering = false
+        };
+        bar.Controls.Add(_lblListCount, 1, 0);
+
+        var btnMark = UiTheme.CreateToolbarButton("Marcar visibles", 34, primary: false, minWidth: 130);
+        btnMark.Margin = new Padding(0, 0, 8, 0);
+        btnMark.Click += (_, _) => SetAllVisibleRowsIncluded(_grid, true);
+        bar.Controls.Add(btnMark, 2, 0);
+
+        var btnUnmark = UiTheme.CreateToolbarButton("Quitar visibles", 34, primary: false, minWidth: 130);
+        btnUnmark.Margin = Padding.Empty;
+        btnUnmark.Click += (_, _) => SetAllVisibleRowsIncluded(_grid, false);
+        bar.Controls.Add(btnUnmark, 3, 0);
+
+        return bar;
     }
 
     private DataGridView CreateDatabaseGrid()
@@ -335,7 +371,7 @@ public partial class Form1 : Form
             Name = "colTipo",
             HeaderText = "Tipo",
             ReadOnly = true,
-            FillWeight = 24,
+            FillWeight = 18,
             MinimumWidth = 130,
             SortMode = DataGridViewColumnSortMode.Automatic
         };
@@ -348,8 +384,8 @@ public partial class Form1 : Form
             Name = "colNombre",
             HeaderText = "Nombre",
             ReadOnly = true,
-            FillWeight = 46,
-            MinimumWidth = 200,
+            FillWeight = 42,
+            MinimumWidth = 220,
             SortMode = DataGridViewColumnSortMode.Automatic
         };
         colNombre.DefaultCellStyle.WrapMode = DataGridViewTriState.False;
@@ -361,13 +397,28 @@ public partial class Form1 : Form
             Name = "colDb",
             HeaderText = "Base en SQL Server",
             ReadOnly = true,
-            FillWeight = 30,
+            FillWeight = 26,
             MinimumWidth = 140,
             SortMode = DataGridViewColumnSortMode.Automatic
         };
         colDb.DefaultCellStyle.WrapMode = DataGridViewTriState.False;
         colDb.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleLeft;
         grid.Columns.Add(colDb);
+
+        // Tamaño de los datos: ayuda a estimar tiempo y espacio del backup.
+        var colSize = new DataGridViewTextBoxColumn
+        {
+            Name = "colSize",
+            HeaderText = "Tamaño",
+            ReadOnly = true,
+            FillWeight = 14,
+            MinimumWidth = 96,
+            SortMode = DataGridViewColumnSortMode.Automatic
+        };
+        colSize.DefaultCellStyle.WrapMode = DataGridViewTriState.False;
+        colSize.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight;
+        colSize.HeaderCell.Style.Alignment = DataGridViewContentAlignment.MiddleRight;
+        grid.Columns.Add(colSize);
 
         return grid;
     }
@@ -444,16 +495,17 @@ public partial class Form1 : Form
         ToggleRowInclusion(gr);
     }
 
-    private static void SetRowInclusion(DataGridViewRow gr, bool selected)
+    private void SetRowInclusion(DataGridViewRow gr, bool selected)
     {
         if (gr.IsNewRow || gr.Tag is not ServerDatabaseRow row)
             return;
         row.Selected = selected;
         gr.Cells["colSel"].Value = selected ? "Sí" : "No";
         gr.DataGridView?.InvalidateCell(gr.Cells["colSel"]);
+        UpdateSelectionSummary();
     }
 
-    private static void ToggleRowInclusion(DataGridViewRow gr)
+    private void ToggleRowInclusion(DataGridViewRow gr)
     {
         if (gr.IsNewRow || gr.Tag is not ServerDatabaseRow row)
             return;
@@ -475,19 +527,19 @@ public partial class Form1 : Form
         return [];
     }
 
-    private static void SetTargetRowsIncluded(DataGridView grid, bool included)
+    private void SetTargetRowsIncluded(DataGridView grid, bool included)
     {
         foreach (var gr in GetContextTargetRows(grid))
             SetRowInclusion(gr, included);
     }
 
-    private static void ToggleTargetRowsIncluded(DataGridView grid)
+    private void ToggleTargetRowsIncluded(DataGridView grid)
     {
         foreach (var gr in GetContextTargetRows(grid))
             ToggleRowInclusion(gr);
     }
 
-    private static void SetAllVisibleRowsIncluded(DataGridView grid, bool included)
+    private void SetAllVisibleRowsIncluded(DataGridView grid, bool included)
     {
         foreach (DataGridViewRow gr in grid.Rows)
         {
@@ -517,6 +569,7 @@ public partial class Form1 : Form
             "colNombre" => CompareNombreSort(a, b),
             "colTipo" => string.Compare(a.GridTipo, b.GridTipo, StringComparison.CurrentCultureIgnoreCase),
             "colDb" => string.Compare(a.PhysicalName, b.PhysicalName, StringComparison.OrdinalIgnoreCase),
+            "colSize" => (a.SizeBytes ?? -1).CompareTo(b.SizeBytes ?? -1),
             _ => string.Compare(
                 Convert.ToString(e.CellValue1) ?? "",
                 Convert.ToString(e.CellValue2) ?? "",
@@ -566,6 +619,14 @@ public partial class Form1 : Form
 
         if (colName == "colDb")
             e.CellStyle.Font = UiTheme.UiFont(9.5f, FontStyle.Bold);
+
+        if (colName == "colSize")
+        {
+            // explícito: las filas alternas tienen su propio estilo y pisaban la alineación de la columna
+            e.CellStyle.Alignment = DataGridViewContentAlignment.MiddleRight;
+            e.CellStyle.ForeColor = UiTheme.TextMuted;
+            e.CellStyle.Padding = new Padding(0, 0, 10, 0);
+        }
     }
 
     private void PinManagerRowFirst()
@@ -615,10 +676,30 @@ public partial class Form1 : Form
             return;
         if (e.RowIndex < 0 || e.ColumnIndex < 0 || e.ColumnIndex >= grid.Columns.Count)
             return;
-        if (grid.Columns[e.ColumnIndex].Name != "colSel")
+        var colName = grid.Columns[e.ColumnIndex].Name;
+        if (colName != "colSel" && colName != "colTipo")
             return;
         if (grid.Rows[e.RowIndex].Tag is not ServerDatabaseRow r)
             return;
+
+        // Tipo: etiqueta (igual que en el selector), con «Manager» destacado en oscuro.
+        if (colName == "colTipo")
+        {
+            e.PaintBackground(e.CellBounds, true);
+            var chipText = TypeChip.ShortText(r.GridTipo);
+            if (chipText.Length > 0)
+            {
+                e.Graphics!.SmoothingMode = SmoothingMode.AntiAlias;
+                TypeChip.Draw(
+                    grid, e.Graphics!, chipText,
+                    e.CellBounds.X + UiTheme.Scale(grid, 10),
+                    e.CellBounds.Y + e.CellBounds.Height / 2,
+                    TypeChip.IsManager(r.GridTipo));
+            }
+
+            e.Handled = true;
+            return;
+        }
 
         e.PaintBackground(e.CellBounds, true);
 
@@ -660,48 +741,34 @@ public partial class Form1 : Form
             TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
     }
 
-    private void PopulateEmpresaCombo()
+    private void PopulateEmpresaPicker()
     {
         _suspendEmpresaFilter = true;
         try
         {
-            _cmbEmpresa.Items.Clear();
-            _cmbEmpresa.Items.Add(new EmpresaOption(null, "Todas"));
+            var items = new List<DatabasePickerItem>
+            {
+                new("Todas las empresas", "", $"{_rows.Count} bases", payload: null)
+            };
+
             var groups = _rows
                 .Where(r => !string.IsNullOrEmpty(r.MatchedEmpCode))
                 .GroupBy(r => r.MatchedEmpCode!, StringComparer.OrdinalIgnoreCase)
-                .OrderBy(g => g.First().FriendlyName, StringComparer.CurrentCultureIgnoreCase);
+                .Select(g => (
+                    Code: g.Key,
+                    Name: g.Select(r => r.FriendlyName).FirstOrDefault(n => !string.IsNullOrWhiteSpace(n))?.Trim() ?? g.Key,
+                    Count: g.Count()))
+                .OrderBy(g => g.Name, StringComparer.CurrentCultureIgnoreCase);
 
             foreach (var g in groups)
-            {
-                var raz = g.First().FriendlyName;
-                if (string.IsNullOrWhiteSpace(raz))
-                    raz = g.Key;
-                _cmbEmpresa.Items.Add(new EmpresaOption(g.Key, $"({g.Key}) — {raz}"));
-            }
+                items.Add(new DatabasePickerItem(g.Name, g.Code, g.Count == 1 ? "1 base" : $"{g.Count} bases", payload: g.Code));
 
-            _cmbEmpresa.SelectedIndex = 0;
+            _empresaPicker.SetItems(items, preferredPhysical: null, selectFirstIfNone: true);
         }
         finally
         {
             _suspendEmpresaFilter = false;
         }
-
-        var maxText = 380;
-        if (_cmbEmpresa.Items.Count > 0)
-        {
-            using var g = _cmbEmpresa.CreateGraphics();
-            foreach (var item in _cmbEmpresa.Items)
-            {
-                var text = item?.ToString() ?? "";
-                var w = (int)Math.Ceiling(g.MeasureString(text, _cmbEmpresa.Font).Width) + 56;
-                if (w > maxText)
-                    maxText = w;
-            }
-        }
-
-        var comboWidth = Math.Max(380, Math.Min(maxText, 560));
-        _cmbEmpresa.DropDownWidth = Math.Max(480, comboWidth);
 
         ApplyRowVisibilityFilter();
     }
@@ -722,12 +789,17 @@ public partial class Form1 : Form
 
     private void ApplyRowVisibilityFilter()
     {
-        if (_cmbEmpresa.Items.Count == 0)
+        if (_empresaPicker is null || _txtSearch is null)
             return;
 
-        var opt = _suspendEmpresaFilter ? null : _cmbEmpresa.SelectedItem as EmpresaOption;
-        var code = opt?.Code;
+        // null = «Todas las empresas»
+        var code = _suspendEmpresaFilter ? null : _empresaPicker.Selected?.Payload as string;
+        var terms = DatabasePicker.Normalize(_txtSearch.Text)
+            .Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         var mgr = ManagerDbName();
+
+        // Ocultar la fila actual de la grilla lanza una excepción: se suelta antes de filtrar.
+        _grid.CurrentCell = null;
 
         foreach (DataGridViewRow gr in _grid.Rows)
         {
@@ -739,10 +811,20 @@ public partial class Form1 : Form
                 || isMgr
                 || (r.MatchedEmpCode is not null && r.MatchedEmpCode.Equals(code, StringComparison.OrdinalIgnoreCase));
 
-            gr.Visible = matchesEmpresa;
+            var matchesText = true;
+            if (terms.Length > 0)
+            {
+                var haystack = DatabasePicker.Normalize(
+                    $"{BejermanDatabaseRules.DisplayNameWithCompany(r)} {r.FriendlyName} {r.GridNombre} " +
+                    $"{r.PhysicalName} {r.GridTipo} {r.MatchedEmpCode}");
+                matchesText = terms.All(t => haystack.Contains(t, StringComparison.Ordinal));
+            }
+
+            gr.Visible = matchesEmpresa && matchesText;
         }
 
         PinManagerRowFirst();
+        UpdateSelectionSummary();
     }
 
     private async Task LoadDatabasesAsync()
@@ -763,10 +845,11 @@ public partial class Form1 : Form
         try
         {
             _suspendEmpresaFilter = true;
-            _cmbEmpresa.Items.Clear();
-            _cmbEmpresa.Items.Add(new EmpresaOption(null, "Todas"));
-            _cmbEmpresa.SelectedIndex = 0;
-            _cmbEmpresa.Enabled = false;
+            _empresaPicker.SetItems(
+                [new DatabasePickerItem("Todas las empresas", "", "", payload: null)],
+                preferredPhysical: null,
+                selectFirstIfNone: true);
+            _empresaPicker.Enabled = false;
             _grid.Rows.Clear();
             _rows.Clear();
 
@@ -789,19 +872,31 @@ public partial class Form1 : Form
 
             var mgrName = ManagerDbName();
 
+            // Tamaño de cada base (informativo): una sola consulta; si falla, la columna muestra «—».
+            var sizes = await BackupCoordinator.ReadDatabaseSizesAsync(_connectionString, ct).ConfigureAwait(true);
+            if (IsDisposed || !IsHandleCreated || ct.IsCancellationRequested)
+                return;
+
             foreach (var row in _rows)
             {
                 var isManager = row.PhysicalName.Equals(mgrName, StringComparison.OrdinalIgnoreCase);
                 row.Selected = isManager;
+                row.SizeBytes = sizes.TryGetValue(row.PhysicalName, out var bytes) ? bytes : null;
 
                 var incluir = row.Selected ? "Sí" : "No";
-                var i = _grid.Rows.Add(incluir, row.GridTipo, row.GridNombre, row.PhysicalName);
+                var i = _grid.Rows.Add(
+                    incluir,
+                    row.GridTipo,
+                    BejermanDatabaseRules.DisplayNameWithCompany(row), // con la empresa: «Facilities SA · Ejercicio 29»
+                    row.PhysicalName,
+                    FormatSize(row));
                 _grid.Rows[i].Tag = row;
             }
 
             PinManagerRowFirst();
-            PopulateEmpresaCombo();
-            _cmbEmpresa.Enabled = true;
+            PopulateEmpresaPicker();
+            _empresaPicker.Enabled = true;
+            UpdateSelectionSummary();
 
             SetConnectionStatus(true, server);
             AppendLog($"Se listaron {_rows.Count} bases. Listo para respaldar.");
@@ -842,6 +937,9 @@ public partial class Form1 : Form
         }
     }
 
+    private static string FormatSize(ServerDatabaseRow row) =>
+        row.SizeBytes is { } bytes ? ProgressText.FormatBytes(bytes) : "—";
+
     private void SetConnectionStatus(bool connected, string? server)
     {
         if (IsDisposed || !IsHandleCreated)
@@ -851,39 +949,57 @@ public partial class Form1 : Form
 
     private string ManagerDbName() => BejermanDatabaseRules.ResolveManagerDbName(_config);
 
-    private List<ServerDatabaseRow> GetSelectedRows()
+    /// <summary>
+    /// TODAS las bases marcadas, estén visibles o no. Antes las que quedaban ocultas por el filtro
+    /// de empresa se salteaban sin avisar; el filtro es solo una ayuda para ver la lista.
+    /// </summary>
+    private List<ServerDatabaseRow> GetSelectedRows() => _rows.Where(r => r.Selected).ToList();
+
+    /// <summary>Contador de la lista y resumen «qué se va a respaldar» junto al botón.</summary>
+    private void UpdateSelectionSummary()
     {
-        var sel = new List<ServerDatabaseRow>();
+        if (_lblSelectionSummary is null || _lblListCount is null)
+            return;
+
+        var selected = GetSelectedRows();
+        _lblListCount.Text = $"{selected.Count} de {_rows.Count} marcadas";
+
+        if (selected.Count == 0)
+        {
+            _lblSelectionSummary.ForeColor = UiTheme.TextMuted;
+            _lblSelectionSummary.Text = "Marcá al menos una base en la lista para respaldar.";
+            _toolTip.SetToolTip(_lblSelectionSummary, "");
+            return;
+        }
+
+        var visible = new HashSet<ServerDatabaseRow>();
         foreach (DataGridViewRow gr in _grid.Rows)
         {
-            if (gr.IsNewRow || !gr.Visible)
-                continue;
-            if (gr.Tag is ServerDatabaseRow { Selected: true } r)
-                sel.Add(r);
+            if (!gr.IsNewRow && gr.Visible && gr.Tag is ServerDatabaseRow vr)
+                visible.Add(vr);
         }
 
-        return sel;
-    }
+        var hidden = selected.Count(r => !visible.Contains(r));
+        var knownBytes = selected.Where(r => r.SizeBytes.HasValue).Sum(r => r.SizeBytes!.Value);
 
-    private void OpenScheduleDialog()
-    {
-        if (string.IsNullOrEmpty(_connectionString) || string.IsNullOrWhiteSpace(AppSession.ServerName))
-        {
-            MessageBox.Show(this, "Conectá al servidor SQL desde la pantalla principal.", Text,
-                MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            return;
-        }
+        var text = selected.Count == 1
+            ? "Se va a respaldar 1 base"
+            : $"Se van a respaldar {selected.Count} bases";
+        if (knownBytes > 0)
+            text += "  ·  " + ProgressText.FormatBytes(knownBytes);
+        if (hidden > 0)
+            text += hidden == 1
+                ? "  ·  1 marcada fuera del filtro actual (también se respalda)"
+                : $"  ·  {hidden} marcadas fuera del filtro actual (también se respaldan)";
 
-        if (_rows.Count == 0)
-        {
-            MessageBox.Show(this, "Todavía no se cargaron las bases. Esperá a que termine el listado.", Text,
-                MessageBoxButtons.OK, MessageBoxIcon.Information);
-            return;
-        }
+        _lblSelectionSummary.ForeColor = UiTheme.PrimaryDark;
+        _lblSelectionSummary.Text = text;
 
-        var preselected = GetSelectedRows().Select(r => r.PhysicalName);
-        using var dlg = new ScheduleBackupForm(AppSession.ServerName, _rows, preselected);
-        dlg.ShowDialog(this);
+        var names = selected.Take(25).Select(r => "• " + BejermanDatabaseRules.DisplayNameWithCompany(r) + "  [" + r.PhysicalName + "]");
+        var tip = string.Join("\r\n", names);
+        if (selected.Count > 25)
+            tip += $"\r\n… y {selected.Count - 25} más";
+        _toolTip.SetToolTip(_lblSelectionSummary, tip);
     }
 
     private async Task RunAsync()
@@ -915,13 +1031,10 @@ public partial class Form1 : Form
         }
 
         _btnRun.Enabled = false;
-        _progress.Value = 0;
-        _lblProgressPct.Text = "0 %";
-        _lblBackupStatus.Text = "Iniciando…";
+        _progressSession.Begin("Preparando");
 
         var log = new Progress<string>(AppendLog);
-        var sw = Stopwatch.StartNew();
-        var uiProgress = new Progress<BackupProgressUpdate>(u => ApplyBackupProgress(u, sw));
+        var uiProgress = new Progress<BackupProgressUpdate>(ApplyBackupProgress);
 
         try
         {
@@ -935,8 +1048,7 @@ public partial class Form1 : Form
                 .ConfigureAwait(true);
             AppendLog("Operación finalizada.");
 
-            _progress.Value = 100;
-            _lblProgressPct.Text = "100 %";
+            _progressSession.Finish("Backup completo");
 
             if (!string.IsNullOrEmpty(result.ZipFilePath))
                 OpenFolderInExplorer(result.OutputDirectory);
@@ -1019,6 +1131,9 @@ public partial class Form1 : Form
         }
         finally
         {
+            // Si terminó con error o se descartó, no dejar la barra «corriendo» ni con valores viejos.
+            if (_progressSession.IsRunning)
+                _progressSession.Reset("El backup no se completó.");
             _btnRun.Enabled = true;
         }
     }
@@ -1042,8 +1157,8 @@ public partial class Form1 : Form
         _suspendEmpresaFilter = true;
         try
         {
-            if (_cmbEmpresa.Items.Count > 0)
-                _cmbEmpresa.SelectedIndex = 0;
+            _empresaPicker.SelectFirst();
+            _txtSearch.Clear();
         }
         finally
         {
@@ -1051,19 +1166,23 @@ public partial class Form1 : Form
         }
 
         ApplyRowVisibilityFilter();
-
-        _progress.Value = 0;
-        _lblProgressPct.Text = "0 %";
-        _lblBackupStatus.Text = "";
+        UpdateSelectionSummary();
+        // La barra queda en «Backup completo» con el tiempo total; se reinicia al próximo backup.
     }
 
-    private void ApplyBackupProgress(BackupProgressUpdate u, Stopwatch sw)
+    private void ApplyBackupProgress(BackupProgressUpdate u)
     {
-        var n = Math.Clamp(u.Percent, 0, 100);
-        _progress.Value = n;
-        _lblProgressPct.Text = u.IsFinalizing && n >= 90 ? "Finalizando…" : $"{n} %";
+        var stageTitle = u.StageCount > 1
+            ? $"Etapa {u.StageIndex + 1} de {u.StageCount} · {u.StageName}"
+            : u.StageName;
 
-        _lblBackupStatus.Text = UiTheme.FormatProgressStatus(u.Status, n, sw);
+        _progressSession.Update(
+            stageKey: u.StageName,
+            title: stageTitle,
+            detail: u.Status,
+            done: u.DoneUnits,
+            total: u.TotalUnits,
+            indeterminate: u.Indeterminate);
     }
 
     private void OpenFolderInExplorer(string path)

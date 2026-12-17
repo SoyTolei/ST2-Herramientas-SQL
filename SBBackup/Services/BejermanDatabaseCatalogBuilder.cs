@@ -132,12 +132,7 @@ public sealed class BejermanDatabaseCatalogBuilder(AppConfig config)
         return rows;
     }
 
-    private static bool IsContabilidadRow(ServerDatabaseRow row)
-    {
-        var n = row.PhysicalName.Trim();
-        return row.IsSbdaLinkedExercise
-            || System.Text.RegularExpressions.Regex.IsMatch(n, @"^(?i)base\d+$")
-            || System.Text.RegularExpressions.Regex.IsMatch(n, @"\d{4}$")
-            || string.Equals(row.ProductLine, "Ejercicio Contable", StringComparison.OrdinalIgnoreCase);
-    }
+    // Una sola regla de clasificación (ver BejermanDatabaseRules.IsContabilidadRow).
+    private static bool IsContabilidadRow(ServerDatabaseRow row) =>
+        BejermanDatabaseRules.IsContabilidadRow(row, row.PhysicalName);
 }

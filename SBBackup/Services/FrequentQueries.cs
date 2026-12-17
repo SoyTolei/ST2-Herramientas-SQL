@@ -38,6 +38,28 @@ public static class FrequentQueries
             .Replace("{filasDevueltas}", rowsReturned.ToString("N0"), StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>
+    /// Script «Crear usuario BEJERMAN». La clave estándar no está en el código fuente: viene de
+    /// <see cref="LocalSecrets"/>. Sin clave disponible deja un marcador SIN comillas
+    /// (<c>&lt;INGRESAR CLAVE&gt;</c>) a propósito: si alguien lo ejecuta sin completarlo da error de sintaxis,
+    /// en vez de crear un login sysadmin con una clave inventada.
+    /// </summary>
+    internal static string BuildCreateBejermanUserScript(string? password)
+    {
+        var passwd = string.IsNullOrEmpty(password)
+            ? "<INGRESAR CLAVE>"
+            : "'" + password.Replace("'", "''", StringComparison.Ordinal) + "'";
+
+        return "sp_addlogin @loginame = 'BEJERMAN',@passwd = " + passwd + ",@defdb = 'master', @deflanguage = 'us_english'\r\n" +
+               "go\r\n" +
+               "sp_grantdbaccess @loginame = 'BEJERMAN'\r\n" +
+               "go\r\n" +
+               "sp_addrolemember  @rolename = 'db_owner' , @membername = 'BEJERMAN'\r\n" +
+               "go\r\n" +
+               "sp_addsrvrolemember @rolename = 'sysadmin',  @loginame = 'BEJERMAN'\r\n" +
+               "go";
+    }
+
     public static IReadOnlyList<Group> Groups { get; } =
     [
         new Group("Consultas de gestión",
@@ -323,15 +345,11 @@ public static class FrequentQueries
 
             new Item(
                 "Crear usuario BEJERMAN",
-                "sp_addlogin @loginame = 'BEJERMAN',@passwd = '<CLAVE_SQL>',@defdb = 'master', @deflanguage = 'us_english'\r\n" +
-                "go\r\n" +
-                "sp_grantdbaccess @loginame = 'BEJERMAN'\r\n" +
-                "go\r\n" +
-                "sp_addrolemember  @rolename = 'db_owner' , @membername = 'BEJERMAN'\r\n" +
-                "go\r\n" +
-                "sp_addsrvrolemember @rolename = 'sysadmin',  @loginame = 'BEJERMAN'\r\n" +
-                "go",
-                "Reemplazá <CLAVE_SQL> por la clave local antes de ejecutar. Crea el login BEJERMAN, lo agrega a la base elegida como db_owner y le da sysadmin.",
+                BuildCreateBejermanUserScript(LocalSecrets.SqlPassword),
+                "Crea el login BEJERMAN, lo agrega a la base elegida como db_owner y le da sysadmin." +
+                (LocalSecrets.SqlPassword.Length == 0
+                    ? " Antes de ejecutar, reemplazá <INGRESAR CLAVE> por la clave estándar, entre comillas simples."
+                    : ""),
                 SuccessMessage: "Usuario BEJERMAN creado/configurado correctamente (login, acceso a la base y sysadmin)."),
 
             new Item(

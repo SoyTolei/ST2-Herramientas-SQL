@@ -19,17 +19,22 @@ public sealed class RestoreForm : Form
     private Label _lblConnStatus = null!;
     private DataGridView _gridFiles = null!;
     private Label _lblCount = null!;
+    private readonly ToolTip _toolTip = new();
+    private string _countTextFull = "";
+    private string _countTextCompact = "";
     private Button _btnPick = null!;
+    private Button _btnRemove = null!;
+    private Button _btnClear = null!;
     private Button _btnRestore = null!;
     private OrangeProgressBar _progress = null!;
     private Label _lblPercent = null!;
     private Label _lblRestoreStatus = null!;
+    private ProgressSession _progressSession = null!;
     private bool _running;
 
     public RestoreForm()
     {
         Text = "ST2 · Restaurar base";
-        UiTheme.ApplyDpiAwareScaling(this);
         AppIcon.Apply(this);
         Font = UiTheme.UiFont();
         BackColor = UiTheme.AppBack;
@@ -39,6 +44,14 @@ public sealed class RestoreForm : Form
         MaximizeBox = true;
         MinimumSize = new Size(640, 480);
         BuildUi();
+
+        // Autoescalado por DPI DESPUÉS de crear los controles (ver comentario en HomeForm).
+        UiTheme.ApplyDpiAwareScaling(this);
+
+        // El resumen de la lista se reajusta al ancho disponible cuando cambia la ventana. Se escucha
+        // el SizeChanged del FORM y no el del label: reasignar Label.Text en pleno layout del
+        // TableLayoutPanel deja al label con su tamaño por defecto (100x23) en vez del de la celda.
+        SizeChanged += (_, _) => FitCountText();
     }
 
     private void BuildUi()
@@ -76,9 +89,9 @@ public sealed class RestoreForm : Form
             "Importante",
             "Si la base ya está en este servidor, se reemplaza por el contenido del backup." + Environment.NewLine +
             "Mientras restaura, se desconecta a todos los usuarios de esa base.",
-            UiTheme.Danger,
-            UiTheme.IncludeNoBg,
-            UiTheme.IncludeNoFg);
+            UiTheme.Primary,
+            UiTheme.PrimarySoft,
+            UiTheme.PrimaryDark);
         root.Controls.Add(warn, 0, 1);
 
         const int maxVisibleFiles = 7;
@@ -97,36 +110,43 @@ public sealed class RestoreForm : Form
         filesInner.RowStyles.Add(new RowStyle(SizeType.Absolute, 22f));
         filesInner.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
 
-        var pickHost = new Panel
+        // Barra de herramientas: acción principal (naranja) a la izquierda; las de lista, discretas
+        // y a la derecha. Fondo opaco (Surface): con Transparent los botones redondeados dibujaban
+        // esquinas negras.
+        var toolbar = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
-            BackColor = Color.Transparent,
-            Padding = new Padding(6, 6, 6, 2),
-            AutoSize = false
+            ColumnCount = 4,
+            RowCount = 1,
+            BackColor = UiTheme.Surface,
+            Padding = new Padding(6, 4, 6, 4),
+            Margin = Padding.Empty
         };
-        _btnPick = new RoundedActionButton
-        {
-            Text = "Elegir Base/s a restaurar",
-            Enabled = false,
-            AutoSize = false,
-            Anchor = AnchorStyles.Left | AnchorStyles.Top
-        };
-        UiTheme.StylePickFileButton(_btnPick);
-        var needW = TextRenderer.MeasureText(
-            _btnPick.Text,
-            _btnPick.Font,
-            Size.Empty,
-            TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding).Width + 48;
-        _btnPick.Size = new Size(Math.Max(needW, 260), 38);
-        _btnPick.MinimumSize = _btnPick.Size;
-        _btnPick.MaximumSize = _btnPick.Size;
+        toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+        toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        toolbar.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+
+        _btnPick = CreateToolbarButton("Elegir Base/s a restaurar", 38, primary: true, minWidth: 230);
         _btnPick.Click += async (_, _) => await PickFilesAsync().ConfigureAwait(true);
-        pickHost.Controls.Add(_btnPick);
-        filesInner.Controls.Add(pickHost, 0, 0);
+        toolbar.Controls.Add(_btnPick, 0, 0);
+
+        _btnRemove = CreateToolbarButton("Quitar seleccionada", 38, primary: false, minWidth: 150);
+        _btnRemove.Margin = new Padding(0, 0, 8, 0);
+        _btnRemove.Click += (_, _) => RemoveSelectedFile();
+        toolbar.Controls.Add(_btnRemove, 2, 0);
+
+        _btnClear = CreateToolbarButton("Limpiar lista", 38, primary: false, minWidth: 110);
+        _btnClear.Margin = Padding.Empty;
+        _btnClear.Click += (_, _) => ClearFilesList();
+        toolbar.Controls.Add(_btnClear, 3, 0);
+
+        filesInner.Controls.Add(toolbar, 0, 0);
 
         _lblCount = new Label
         {
-            Text = "Elegí bases (.bak). Podés sumar más desde otras carpetas.",
+            Text = "",
             Dock = DockStyle.Fill,
             AutoEllipsis = true,
             TextAlign = ContentAlignment.MiddleLeft,
@@ -150,51 +170,33 @@ public sealed class RestoreForm : Form
             BackColor = UiTheme.AppBack,
             Margin = new Padding(0)
         };
-        bottom.RowStyles.Add(new RowStyle(SizeType.Absolute, 72f));
-        bottom.RowStyles.Add(new RowStyle(SizeType.Absolute, 58f));
+        bottom.RowStyles.Add(new RowStyle(SizeType.Absolute, 56f));
+        bottom.RowStyles.Add(new RowStyle(SizeType.Absolute, 80f));
 
         var actionHost = new Panel
         {
             Dock = DockStyle.Fill,
             BackColor = UiTheme.AppBack,
-            Padding = new Padding(0, 8, 0, 12)
+            Padding = new Padding(0, 8, 0, 6)
         };
-        var actionRow = new TableLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            ColumnCount = 2,
-            RowCount = 1,
-            BackColor = UiTheme.AppBack
-        };
-        actionRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        actionRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
-        _btnRestore = new RoundedActionButton { Text = "Restaurar Bases", Enabled = false };
+        _btnRestore = new RoundedActionButton { Text = "Restaurar Bases", Enabled = false, Dock = DockStyle.Left };
         UiTheme.StyleRestoreButton(_btnRestore);
         _btnRestore.Margin = new Padding(0);
         _btnRestore.Click += async (_, _) => await RunRestoreAsync().ConfigureAwait(true);
-        actionRow.Controls.Add(_btnRestore, 0, 0);
-        _lblRestoreStatus = new Label
-        {
-            Text = "",
-            Dock = DockStyle.Fill,
-            AutoEllipsis = true,
-            Margin = new Padding(14, 10, 0, 0),
-            TextAlign = ContentAlignment.MiddleLeft,
-            ForeColor = UiTheme.TextMuted,
-            Font = UiTheme.UiFont(9.5f)
-        };
-        actionRow.Controls.Add(_lblRestoreStatus, 1, 0);
-        actionHost.Controls.Add(actionRow);
+        actionHost.Controls.Add(_btnRestore);
         bottom.Controls.Add(actionHost, 0, 0);
 
-        var progShell = UiTheme.CreateProgressShell(out _progress, out _lblPercent);
+        // Panel de progreso: estado arriba (etapa, tamaños, tiempo) y barra abajo.
+        var progShell = UiTheme.CreateProgressPanel(out _progress, out _lblPercent, out _lblRestoreStatus);
         progShell.Dock = DockStyle.Fill;
         bottom.Controls.Add(progShell, 0, 1);
+        _progressSession = new ProgressSession(_progress, _lblPercent, _lblRestoreStatus);
+        FormClosed += (_, _) => _progressSession.Dispose();
         root.Controls.Add(bottom, 0, 3);
 
         shell.Controls.Add(root, 0, 1);
         Controls.Add(shell);
-        UiTheme.BindSubFormScreenSizing(this, 720, 600);
+        UiTheme.BindSubFormScreenSizing(this, 780, 600);
         Shown += (_, _) => ApplySessionState();
     }
 
@@ -206,9 +208,46 @@ public sealed class RestoreForm : Form
         _btnPick.Enabled = enabled && !_running;
         _gridFiles.Enabled = enabled;
         _btnRestore.Enabled = enabled && !_running && _files.Count > 0;
-        _lblCount.Text = enabled
-            ? (_files.Count == 0 ? "Ningún archivo seleccionado." : $"{_files.Count} archivo(s) seleccionado(s).")
-            : "Conectá al servidor SQL desde la pantalla principal.";
+        UpdateListButtons();
+        SetCountText(
+            enabled
+                ? (_files.Count == 0 ? "Podés sumar archivos de distintas carpetas." : $"{_files.Count} archivo(s) seleccionado(s).")
+                : "",
+            UiTheme.TextMuted);
+    }
+
+    /// <summary>
+    /// Resumen de una línea sobre la grilla. Si el texto completo no entra (ventana angosta o varios
+    /// avisos a la vez) se muestra la versión compacta y el texto completo queda en el tooltip.
+    /// </summary>
+    private void SetCountText(string full, Color color, string? compact = null)
+    {
+        _countTextFull = full;
+        _countTextCompact = compact ?? full;
+        _lblCount.ForeColor = color;
+        FitCountText();
+    }
+
+    private void FitCountText()
+    {
+        var available = _lblCount.ClientSize.Width;
+        var fullFits = true;
+        if (available > 0 && _countTextFull.Length > 0)
+        {
+            // Sin NoPadding: el label dibuja con el relleno normal de GDI y, si el texto roza el borde,
+            // AutoEllipsis lo corta igual. Más un margen chico para no quedar justo.
+            var needed = TextRenderer.MeasureText(
+                _countTextFull,
+                _lblCount.Font,
+                new Size(int.MaxValue, int.MaxValue),
+                TextFormatFlags.Left | TextFormatFlags.SingleLine).Width;
+            fullFits = needed + 8 <= available;
+        }
+
+        var text = fullFits ? _countTextFull : _countTextCompact;
+        if (_lblCount.Text != text)
+            _lblCount.Text = text;
+        _toolTip.SetToolTip(_lblCount, fullFits ? string.Empty : _countTextFull);
     }
 
     private void SetRestoreStatus(string text)
@@ -217,12 +256,17 @@ public sealed class RestoreForm : Form
         _lblRestoreStatus.ForeColor = UiTheme.TextMuted;
     }
 
-    private void ApplyRestoreProgress(int percent, string status, Stopwatch sw)
+    /// <summary>Peso de una base en el progreso: tamaño del .bak (lo que se lee/restaura).</summary>
+    private static double RestoreWeight(RestoreCoordinator.RestorePlanItem item)
     {
-        var n = Math.Clamp(percent, 0, 100);
-        _progress.Value = n;
-        _lblPercent.Text = $"{n} %";
-        SetRestoreStatus(UiTheme.FormatProgressStatus(status, n, sw));
+        try
+        {
+            return Math.Max(1, new FileInfo(item.LocalBakPath).Length);
+        }
+        catch
+        {
+            return 1;
+        }
     }
 
     private DataGridView CreateRestoreFilesGrid()
@@ -240,9 +284,22 @@ public sealed class RestoreForm : Form
             AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill
         };
         UiTheme.StyleDataGrid(grid);
-        grid.RowTemplate.Height = 24;
         grid.DefaultCellStyle.Font = UiTheme.UiFont(8.25f);
         grid.AlternatingRowsDefaultCellStyle.Font = UiTheme.UiFont(8.25f);
+
+        // Alto de fila según DPI y fuente (24 px fijos recortaban el texto a 125/150 %).
+        void ApplyRowHeight()
+        {
+            var textH = TextRenderer.MeasureText("Ag", UiTheme.UiFont(8.25f, FontStyle.Bold)).Height;
+            var h = Math.Max(UiTheme.Scale(grid, 24), textH + UiTheme.Scale(grid, 10));
+            grid.RowTemplate.Height = h;
+            foreach (DataGridViewRow r in grid.Rows)
+                r.Height = h;
+        }
+
+        ApplyRowHeight();
+        grid.HandleCreated += (_, _) => ApplyRowHeight();
+        grid.DpiChangedAfterParent += (_, _) => ApplyRowHeight();
         grid.SortCompare += GridFiles_SortCompare;
         grid.Sorted += (_, _) =>
         {
@@ -250,6 +307,28 @@ public sealed class RestoreForm : Form
             RenumberGridRows();
         };
         grid.CellFormatting += GridFiles_CellFormatting;
+        grid.Paint += (_, e) =>
+        {
+            if (grid.Rows.Count > 0)
+                return;
+
+            // Estado vacío: guía en lugar de un hueco en blanco.
+            var area = new Rectangle(0, grid.ColumnHeadersHeight, grid.ClientSize.Width,
+                Math.Max(0, grid.ClientSize.Height - grid.ColumnHeadersHeight));
+            var title = AppSession.IsConnected
+                ? "Elegí uno o más archivos .bak para empezar"
+                : "Conectá al servidor SQL desde la pantalla principal";
+            TextRenderer.DrawText(e.Graphics, title, UiTheme.UiFont(10.5f, FontStyle.Bold), area,
+                UiTheme.TextMuted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        };
+        grid.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Delete)
+            {
+                RemoveSelectedFile();
+                e.Handled = true;
+            }
+        };
 
         var colNum = new DataGridViewTextBoxColumn
         {
@@ -267,7 +346,7 @@ public sealed class RestoreForm : Form
         {
             Name = "colNombre",
             HeaderText = "Nombre",
-            FillWeight = 34,
+            FillWeight = 25,
             MinimumWidth = 120,
             SortMode = DataGridViewColumnSortMode.Automatic
         };
@@ -277,8 +356,8 @@ public sealed class RestoreForm : Form
         {
             Name = "colTamano",
             HeaderText = "Tamaño",
-            FillWeight = 16,
-            MinimumWidth = 72,
+            FillWeight = 12,
+            MinimumWidth = 78,
             SortMode = DataGridViewColumnSortMode.Automatic
         };
         grid.Columns.Add(colTamano);
@@ -287,8 +366,8 @@ public sealed class RestoreForm : Form
         {
             Name = "colFecha",
             HeaderText = "Fecha del backup",
-            FillWeight = 18,
-            MinimumWidth = 100,
+            FillWeight = 22,
+            MinimumWidth = 132,
             SortMode = DataGridViewColumnSortMode.Automatic
         };
         grid.Columns.Add(colFecha);
@@ -297,8 +376,8 @@ public sealed class RestoreForm : Form
         {
             Name = "colCollation",
             HeaderText = "Con el servidor",
-            FillWeight = 22,
-            MinimumWidth = 110,
+            FillWeight = 21,
+            MinimumWidth = 114,
             SortMode = DataGridViewColumnSortMode.Automatic
         };
         grid.Columns.Add(colCollation);
@@ -307,11 +386,12 @@ public sealed class RestoreForm : Form
         {
             Name = "colAccion",
             HeaderText = "Qué hace",
-            FillWeight = 16,
-            MinimumWidth = 90,
+            FillWeight = 20,
+            MinimumWidth = 118, // entra «No compatible» en negrita
             SortMode = DataGridViewColumnSortMode.Automatic
         };
-        colAccion.DefaultCellStyle.ForeColor = UiTheme.Danger;
+        // Rojo solo para "Reemplaza" (ver GridFiles_CellFormatting); "Nueva" no es peligrosa.
+        colAccion.DefaultCellStyle.ForeColor = UiTheme.TextMuted;
         grid.Columns.Add(colAccion);
 
         return grid;
@@ -393,13 +473,29 @@ public sealed class RestoreForm : Form
         if (grid.Columns[e.ColumnIndex].Name == "colNombre")
             e.CellStyle.Font = UiTheme.UiFont(8.25f, FontStyle.Bold);
 
+        // Backup de un SQL más nuevo que el servidor: toda la fila en rojo suave, para que se vea de entrada.
+        if (grid.Rows[e.RowIndex].Tag is RestoreCoordinator.RestoreFilePreview { VersionIncompatible: true })
+        {
+            e.CellStyle.BackColor = UiTheme.IncludeNoBg;
+            e.CellStyle.SelectionBackColor = UiTheme.IncludeNoBg;
+            e.CellStyle.SelectionForeColor = UiTheme.Danger;
+        }
+
+        if (grid.Columns[e.ColumnIndex].Name == "colAccion"
+            && grid.Rows[e.RowIndex].Tag is RestoreCoordinator.RestoreFilePreview accion
+            && (accion.DatabaseExists == true || accion.VersionIncompatible))
+        {
+            e.CellStyle.ForeColor = UiTheme.Danger;
+            e.CellStyle.Font = UiTheme.UiFont(8.25f, FontStyle.Bold);
+        }
+
         if (grid.Columns[e.ColumnIndex].Name == "colCollation"
             && grid.Rows[e.RowIndex].Tag is RestoreCoordinator.RestoreFilePreview preview)
         {
             e.CellStyle.ForeColor = preview.CollationMatches switch
             {
                 true => UiTheme.IncludeYesFg,
-                false => UiTheme.IncludeNoFg,
+                false => UiTheme.PrimaryDark,
                 _ => UiTheme.TextMuted
             };
             if (preview.CollationMatches == false)
@@ -409,10 +505,12 @@ public sealed class RestoreForm : Form
 
     private static string FormatCollationCell(RestoreCoordinator.RestoreFilePreview p)
     {
+        if (p.VersionIncompatible)
+            return "—";
         if (p.CollationMatches == true)
             return "OK";
         if (p.CollationMatches == false)
-            return "Diferente → se ajusta";
+            return "Se ajusta";
         if (!string.IsNullOrWhiteSpace(p.BackupCollation))
             return "Sin comparar";
         return "—";
@@ -434,7 +532,17 @@ public sealed class RestoreForm : Form
         };
     }
 
+    private static string FormatVersionTooltip(RestoreCoordinator.RestoreFilePreview p)
+    {
+        var backup = p.BackupSqlVersion is { } b ? SqlVersionInfo.Describe(b) : "una versión más nueva";
+        var server = p.ServerSqlVersion is { } s ? SqlVersionInfo.Describe(s) : "esta versión";
+        return $"Este backup se hizo en {backup} y el servidor tiene {server}.\n" +
+               "Un backup de una versión más nueva NO se puede restaurar en una más vieja.\n\n" +
+               "Quitalo de la lista, o restauralo en un servidor con la misma versión o una más nueva.";
+    }
+
     private static string FormatActionCell(RestoreCoordinator.RestoreFilePreview p) =>
+        p.VersionIncompatible ? "No compatible" :
         p.DatabaseExists == true ? "Reemplaza" : "Nueva";
 
     private void PinManagerRowFirst()
@@ -508,7 +616,9 @@ public sealed class RestoreForm : Form
                 FormatActionCell(p));
             _gridFiles.Rows[i].Tag = p;
             _gridFiles.Rows[i].Cells["colCollation"].ToolTipText = FormatCollationTooltip(p);
-            _gridFiles.Rows[i].Cells["colAccion"].ToolTipText = p.DatabaseExists == true
+            _gridFiles.Rows[i].Cells["colAccion"].ToolTipText = p.VersionIncompatible
+                ? FormatVersionTooltip(p)
+                : p.DatabaseExists == true
                 ? "La base ya existe: se reemplaza por completo con este backup."
                 : "La base no existe: se crea nueva.";
         }
@@ -560,10 +670,11 @@ public sealed class RestoreForm : Form
 
         if (toAdd.Count == 0)
         {
-            _lblCount.Text = duplicates > 0
-                ? "Esos archivos ya estaban en la lista."
-                : "Ningún archivo nuevo para agregar.";
-            _lblCount.ForeColor = UiTheme.TextMuted;
+            SetCountText(
+                duplicates > 0
+                    ? "Esos archivos ya estaban en la lista."
+                    : "Ningún archivo nuevo para agregar.",
+                UiTheme.TextMuted);
             return;
         }
 
@@ -574,7 +685,7 @@ public sealed class RestoreForm : Form
     private async Task AppendFilePreviewsAsync(IReadOnlyList<string> newPaths)
     {
         _btnRestore.Enabled = false;
-        _lblCount.Text = $"Analizando {newPaths.Count} archivo(s) nuevo(s)…";
+        SetCountText($"Analizando {newPaths.Count} archivo(s) nuevo(s)…", UiTheme.TextMuted);
         SetRestoreStatus("Leyendo metadatos del backup…");
 
         foreach (var path in newPaths)
@@ -597,33 +708,86 @@ public sealed class RestoreForm : Form
         UpdateFilesListUi();
     }
 
+    private static Button CreateToolbarButton(string text, int height, bool primary, int minWidth) =>
+        UiTheme.CreateToolbarButton(text, height, primary, minWidth, enabled: false);
+
+    private void UpdateListButtons()
+    {
+        var canEdit = !_running && AppSession.IsConnected && _files.Count > 0;
+        _btnRemove.Enabled = canEdit;
+        _btnClear.Enabled = canEdit;
+    }
+
+    private void RemoveSelectedFile()
+    {
+        if (_running || _gridFiles.SelectedRows.Count == 0)
+            return;
+        if (_gridFiles.SelectedRows[0].Tag is not RestoreCoordinator.RestoreFilePreview preview)
+            return;
+
+        _filePreviews.Remove(preview);
+        _files.RemoveAll(f => string.Equals(f, preview.LocalPath, StringComparison.OrdinalIgnoreCase));
+        UpdateFilesListUi();
+    }
+
+    private void ClearFilesList()
+    {
+        if (_running || _files.Count == 0)
+            return;
+
+        _files.Clear();
+        _filePreviews.Clear();
+        UpdateFilesListUi();
+    }
+
     private void UpdateFilesListUi()
     {
+        // La lista cambió: el resultado de la corrida anterior (barra completa, tiempos) ya no aplica.
+        if (!_running)
+            _progressSession.Reset();
+
         PopulateFilesGrid();
         PinManagerRowFirst();
         RenumberGridRows();
+        UpdateListButtons();
+
+        if (_files.Count == 0)
+        {
+            SetCountText("Podés sumar archivos de distintas carpetas.", UiTheme.TextMuted);
+            _btnRestore.Enabled = false;
+            SetRestoreStatus("");
+            return;
+        }
 
         var mismatches = _filePreviews.Count(p => p.CollationMatches == false);
         var instanceCollation = _filePreviews
             .Select(p => p.InstanceCollation)
             .FirstOrDefault(c => !string.IsNullOrWhiteSpace(c));
 
-        var countText = _files.Count == 1
-            ? "1 archivo listo para restaurar."
-            : $"{_files.Count} archivos listos para restaurar.";
-        if (!string.IsNullOrWhiteSpace(instanceCollation))
-            countText += $"  ·  Este servidor: {instanceCollation}";
+        var blocked = _filePreviews.Count(p => p.VersionIncompatible);
+
+        // Lo importante primero: si hay backups que no se pueden restaurar, eso va al principio.
+        var countText = _files.Count == 1 ? "1 archivo" : $"{_files.Count} archivos";
+        if (blocked > 0)
+            countText += blocked == 1
+                ? "  ·  1 NO se puede restaurar (SQL más nuevo)"
+                : $"  ·  {blocked} NO se pueden restaurar (SQL más nuevo)";
         if (mismatches > 0)
             countText += mismatches == 1
-                ? "  ·  1 diferente → ST2 lo ajusta al restaurar"
-                : $"  ·  {mismatches} diferentes → ST2 los ajusta al restaurar";
+                ? "  ·  1 con idioma distinto (se ajusta)"
+                : $"  ·  {mismatches} con idioma distinto (se ajustan)";
+        // Lo menos importante (idioma del servidor) va al final y es lo primero que se omite si no entra.
+        var compactText = countText;
+        if (!string.IsNullOrWhiteSpace(instanceCollation))
+            countText += $"  ·  Servidor: {instanceCollation}";
 
-        _lblCount.Text = countText;
-        _lblCount.ForeColor = mismatches > 0 ? UiTheme.IncludeNoFg : UiTheme.TextMuted;
+        SetCountText(countText, blocked > 0 ? UiTheme.Danger : UiTheme.TextMuted, compactText);
         _btnRestore.Enabled = !_running && _files.Count > 0;
-        SetRestoreStatus(mismatches > 0
-            ? "Hay backups con idioma/orden distinto al servidor. Al restaurar, ST2 los ajusta (solo para datos nuevos)."
-            : "");
+        SetRestoreStatus(blocked > 0
+            ? "Un backup de SQL más nuevo no se puede restaurar en uno más viejo (mirá «No compatible»)."
+            : mismatches > 0
+                ? "El idioma distinto se ajusta solo al restaurar (afecta únicamente datos nuevos)."
+                : "");
     }
 
     private async Task RunRestoreAsync()
@@ -631,23 +795,41 @@ public sealed class RestoreForm : Form
         if (_running || _files.Count == 0 || string.IsNullOrEmpty(_connectionString))
             return;
 
+        // Antes de tocar nada: si hay backups de un SQL más nuevo que este servidor, no se puede seguir
+        // (fallarían con un error críptico a mitad de camino).
+        var incompatible = _filePreviews.Where(p => p.VersionIncompatible).ToList();
+        if (incompatible.Count > 0 && incompatible[0].ServerSqlVersion is { } serverVersion)
+        {
+            MessageBox.Show(
+                this,
+                UserMessageSpanish.IncompatibleBackupsMessage(
+                    incompatible.Select(p => (p.DatabaseName ?? Path.GetFileName(p.LocalPath), p.BackupSqlVersion)).ToList(),
+                    serverVersion),
+                "Backup de una versión más nueva",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+            return;
+        }
+
         SetRunning(true);
-        _progress.Value = 0;
-        _lblPercent.Text = "0 %";
-        SetRestoreStatus("Iniciando…");
+        _progressSession.Begin("Preparando");
         var log = new Progress<string>(line => Debug.WriteLine("[SBRestore] " + line));
-        var sw = Stopwatch.StartNew();
 
         var plan = new List<RestoreCoordinator.RestorePlanItem>();
         try
         {
-            SetRestoreStatus("Analizando archivos…");
+            // Fase sin % real (copiar/leer los .bak): barra indeterminada, no un número inventado.
+            _progressSession.Update("prep", "Preparando", "analizando los archivos .bak…", 0, 0, indeterminate: true);
             var staging = await SqlBackupStagingResolver.ResolveSqlWritableCandidatesAsync(
                     _connectionString, log, CancellationToken.None)
                 .ConfigureAwait(true);
 
+            var analyzed = 0;
             foreach (var file in _files)
             {
+                analyzed++;
+                _progressSession.Update("prep", "Preparando",
+                    $"analizando {analyzed}/{_files.Count} · {Path.GetFileName(file)}", 0, 0, indeterminate: true);
                 plan.Add(await _restore.AnalyzeAsync(_connectionString, file, staging, log, CancellationToken.None)
                     .ConfigureAwait(true));
             }
@@ -655,67 +837,97 @@ public sealed class RestoreForm : Form
             var mismatches = plan.Count(p => p.CollationMatches == false);
             var confirmText = BuildRestoreConfirmMessage(plan);
 
-            if (MessageBox.Show(
-                    this,
-                    confirmText,
-                    mismatches > 0 ? "Confirmar — se ajustará el idioma" : "Confirmar restauración",
-                    MessageBoxButtons.YesNo,
-                    MessageBoxIcon.Warning,
-                    MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+            // El tiempo que el usuario tarda en leer la confirmación no es trabajo: se pausa el reloj.
+            _progressSession.Pause();
+            var confirmed = MessageBox.Show(
+                this,
+                confirmText,
+                mismatches > 0 ? "Confirmar — se ajustará el idioma" : "Confirmar restauración",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+            if (!confirmed)
             {
                 AppendLog("Restauración cancelada por el usuario.");
-                SetRestoreStatus("Cancelado.");
+                _progressSession.Reset("Cancelado.");
                 CleanupStaging(plan);
                 return;
             }
 
+            _progressSession.Resume();
+
+            // El avance se pesa por tamaño real del .bak (una base grande no vale lo mismo que la manager)
+            // y dentro de cada base sigue el % que informa SQL Server.
+            var weights = plan.Select(RestoreWeight).ToArray();
+            var totalWork = weights.Sum();
+            double doneBefore = 0;
+
             for (var i = 0; i < plan.Count; i++)
             {
                 var item = plan[i];
-                var basePct = i * 100 / plan.Count;
-                var slice = Math.Max(1, 100 / plan.Count);
-                var statusPrefix = $"{i + 1}/{plan.Count} · «{item.DatabaseName}»";
-                SetRestoreStatus($"{statusPrefix} — iniciando…");
+                var weight = weights[i];
+                var before = doneBefore;
+                var label = $"{i + 1}/{plan.Count} · «{item.DatabaseName}»";
+                _progressSession.Update("restore", "Restaurando", label + " — iniciando", before, totalWork, false);
 
                 var fileProgress = new Progress<RestoreCoordinator.RestoreProgress>(u =>
                 {
-                    var overall = Math.Clamp(basePct + (u.Percent * slice / 100), 0, 99);
-                    var shortStatus = $"{statusPrefix} — {u.Percent} %";
-                    ApplyRestoreProgress(overall, shortStatus, sw);
+                    if (u.IsPostProcessing)
+                    {
+                        // ajustes finales: sin % real → indeterminado
+                        _progressSession.Update("restore", "Restaurando", label + " — aplicando ajustes",
+                            before + weight, totalWork, true);
+                    }
+                    else
+                    {
+                        _progressSession.Update("restore", "Restaurando", label,
+                            before + weight * Math.Clamp(u.Percent, 0, 100) / 100.0, totalWork, false);
+                    }
                 });
 
-                ApplyRestoreProgress(Math.Clamp(basePct + (slice * 95 / 100), 0, 99),
-                    $"{statusPrefix} — restaurando…", sw);
+                try
+                {
+                    await _restore.ExecuteAsync(_connectionString, item, log, fileProgress, CancellationToken.None)
+                        .ConfigureAwait(true);
+                }
+                catch (Exception stepEx)
+                {
+                    // Para el cartel: en qué base falló y qué pasó con las demás.
+                    UserMessageSpanish.TagContext(
+                        stepEx, UserMessageSpanish.RestoreStepContext(i, plan.Count, item.DatabaseName));
+                    throw;
+                }
 
-                await _restore.ExecuteAsync(_connectionString, item, log, fileProgress, CancellationToken.None)
-                    .ConfigureAwait(true);
-
-                ApplyRestoreProgress(Math.Clamp(basePct + slice - 1, 0, 99),
-                    $"{statusPrefix} — ajustes post-restore…", sw);
+                doneBefore += weight;
             }
 
             var alignedOk = plan.Count(p => p.CollationAligned == true);
             var alignedFail = plan.Count(p => p.CollationAligned == false);
             var postNotes = BuildPostRestoreNotes(alignedOk, alignedFail);
 
-            _progress.Value = 100;
-            _lblPercent.Text = "100 %";
-            SetRestoreStatus($"Listo — {plan.Count} base(s) restaurada(s). · ⏱ " +
-                             UiTheme.FormatDuration(sw.Elapsed));
+            _progressSession.Finish($"Listo — {plan.Count} base(s) restaurada(s)");
             MessageBox.Show(this,
                 plan.Count == 1
                     ? $"La base «{plan[0].DatabaseName}» se restauró correctamente.\r\n\r\n{postNotes}"
                     : $"Se restauraron {plan.Count} bases correctamente.\r\n\r\n{postNotes}",
                 Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
+        catch (BackupVersionIncompatibleException vex)
+        {
+            // El mensaje ya viene armado (qué versión es el backup, la del servidor y cómo resolverlo).
+            _progressSession.Reset("No se restauró: backup de una versión más nueva.");
+            MessageBox.Show(this, vex.Message, "Backup de una versión más nueva",
+                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
         catch (Exception ex)
         {
             Debug.WriteLine("[SBRestore] ERROR: " + ex);
-            SetRestoreStatus("La restauración falló.");
+            _progressSession.Reset("La restauración falló.");
             MessageBox.Show(this,
                 UserMessageSpanish.FriendlyError(
-                    "No se pudo completar la restauración. Verificá el .bak, permisos del servicio SQL y que la base no esté en uso.",
-                    ex),
+                    "No se pudo completar la restauración.",
+                    ex,
+                    "Verificá que el archivo .bak esté completo, que el servicio de SQL pueda leerlo y que la base no esté en uso."),
                 Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
         finally
@@ -805,12 +1017,7 @@ public sealed class RestoreForm : Form
         _running = running;
         _btnRestore.Enabled = !running && _files.Count > 0 && !string.IsNullOrEmpty(_connectionString);
         _btnPick.Enabled = !running && !string.IsNullOrEmpty(_connectionString);
-        if (running)
-        {
-            _progress.Value = 0;
-            _lblPercent.Text = "0 %";
-            _lblRestoreStatus.Text = "";
-        }
+        UpdateListButtons();
     }
 
     private static void AppendLog(string line) => Debug.WriteLine("[SBRestore] " + line);

@@ -11,6 +11,9 @@ namespace SBBackup.Services;
 /// </summary>
 public sealed class QueryRunnerCoordinator
 {
+    /// <summary>Clave en <c>Exception.Data</c> con la línea (1-based) del script donde falló.</summary>
+    public const string FailureLineKey = "ST2.ScriptLine";
+
     public sealed class ExecutionResult
     {
         public List<DataTable> ResultSets { get; } = [];
@@ -65,22 +68,32 @@ public sealed class QueryRunnerCoordinator
         try
         {
             var totalAffected = 0;
-            foreach (var batch in SplitBatches(sql))
+            foreach (var (batch, batchStart) in SplitBatches(sql))
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
-                await using var cmd = new SqlCommand(batch, conn, tx) { CommandTimeout = 0 };
-                await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-
-                do
+                try
                 {
-                    if (reader.FieldCount > 0)
-                        result.ResultSets.Add(await ReadResultSetAsync(reader, cancellationToken).ConfigureAwait(false));
-                }
-                while (await reader.NextResultAsync(cancellationToken).ConfigureAwait(false));
+                    await using var cmd = new SqlCommand(batch, conn, tx) { CommandTimeout = 0 };
+                    await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
 
-                if (reader.RecordsAffected > 0)
-                    totalAffected += reader.RecordsAffected;
+                    do
+                    {
+                        if (reader.FieldCount > 0)
+                            result.ResultSets.Add(await ReadResultSetAsync(reader, cancellationToken).ConfigureAwait(false));
+                    }
+                    while (await reader.NextResultAsync(cancellationToken).ConfigureAwait(false));
+
+                    if (reader.RecordsAffected > 0)
+                        totalAffected += reader.RecordsAffected;
+                }
+                catch (SqlException sx) when (sx.LineNumber > 0 && string.IsNullOrEmpty(sx.Procedure))
+                {
+                    // Línea dentro del bloque → línea del script completo (para el cartel y para marcarla en el editor).
+                    UserMessageSpanish.TagWhere(sx, DescribeFailureLocation(sql, batchStart, sx.LineNumber));
+                    sx.Data[FailureLineKey] = AbsoluteLine(batchStart, sx.LineNumber);
+                    throw;
+                }
             }
 
             result.RowsAffected = totalAffected;
@@ -155,22 +168,47 @@ public sealed class QueryRunnerCoordinator
         return $"{baseName} ({n})";
     }
 
-    private static IEnumerable<string> SplitBatches(string sql)
+    /// <summary>
+    /// Parte el script en bloques por las líneas «GO». <c>StartLine</c> es la línea (desde 1) del script
+    /// completo donde empieza cada bloque, para poder decirle al usuario en qué línea real falló.
+    /// </summary>
+    internal static IEnumerable<(string Sql, int StartLine)> SplitBatches(string sql)
     {
         var current = new System.Text.StringBuilder();
+        var startLine = 1;
+        var lineNo = 0;
         foreach (var line in sql.Replace("\r\n", "\n").Split('\n'))
         {
+            lineNo++;
             if (Regex.IsMatch(line, @"^\s*GO\s*;?\s*$", RegexOptions.IgnoreCase))
             {
                 if (current.ToString().Trim().Length > 0)
-                    yield return current.ToString();
+                    yield return (current.ToString(), startLine);
                 current.Clear();
+                startLine = lineNo + 1;
                 continue;
             }
             current.AppendLine(line);
         }
 
         if (current.ToString().Trim().Length > 0)
-            yield return current.ToString();
+            yield return (current.ToString(), startLine);
     }
+
+    /// <summary>«línea 12 del script  →  SELECT * FROM CLI_X» (la línea es del script completo, no del bloque).</summary>
+    internal static string DescribeFailureLocation(string fullScript, int batchStartLine, int errorLineInBatch)
+    {
+        var absolute = batchStartLine + Math.Max(errorLineInBatch, 1) - 1;
+        var lines = fullScript.Replace("\r\n", "\n").Split('\n');
+        var text = absolute >= 1 && absolute <= lines.Length ? lines[absolute - 1].Trim() : "";
+        if (text.Length > 90)
+            text = text[..89] + "…";
+        return text.Length == 0
+            ? $"línea {absolute} del script"
+            : $"línea {absolute} del script  →  {text}";
+    }
+
+    /// <summary>Línea absoluta (1-based) para posicionar el cursor en el editor.</summary>
+    internal static int AbsoluteLine(int batchStartLine, int errorLineInBatch) =>
+        batchStartLine + Math.Max(errorLineInBatch, 1) - 1;
 }

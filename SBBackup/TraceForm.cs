@@ -49,7 +49,6 @@ public sealed class TraceForm : Form
     public TraceForm()
     {
         Text = "ST2 · Traza SQL";
-        UiTheme.ApplyDpiAwareScaling(this);
         AppIcon.Apply(this);
         Font = UiTheme.UiFont();
         BackColor = UiTheme.AppBack;
@@ -65,6 +64,9 @@ public sealed class TraceForm : Form
         _pollTimer.Tick += async (_, _) => await PollOnceAsync().ConfigureAwait(true);
 
         BuildUi();
+
+        // Autoescalado por DPI DESPUÉS de crear los controles (ver comentario en HomeForm).
+        UiTheme.ApplyDpiAwareScaling(this);
         FormClosed += (_, _) =>
         {
             _pollTimer.Stop();
@@ -142,9 +144,9 @@ public sealed class TraceForm : Form
             Padding = new Padding(12, 8, 12, 10)
         };
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 22f));   // conexión
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 142f));  // categorías + filtros + botones
-        root.RowStyles.Add(new RowStyle(SizeType.Percent, 40f));    // grilla
-        root.RowStyles.Add(new RowStyle(SizeType.Percent, 60f));    // detalle + IA
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 132f));  // categorías + filtros + botones
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 50f));    // grilla (la pieza principal: antes sólo 40 %)
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 50f));    // detalle + IA
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 26f));   // status
 
         _lblConnStatus = UiTheme.CreateConnectionStatusLabel();
@@ -295,11 +297,11 @@ public sealed class TraceForm : Form
             Padding = new Padding(0, 4, 0, 4),
             Margin = Padding.Empty
         };
-        _btnStart = MakeActionButton("Iniciar traza", 128, Color.FromArgb(16, 140, 90), Color.FromArgb(10, 110, 70));
+        _btnStart = MakeActionButton("Iniciar traza", 128, UiTheme.Primary, UiTheme.PrimaryDark);
         _btnStart.Click += async (_, _) => await StartAsync().ConfigureAwait(true);
-        _btnPause = MakeActionButton("Pausar", 96, Color.FromArgb(200, 145, 40), Color.FromArgb(170, 120, 25));
+        _btnPause = MakeActionButton("Pausar", 96, UiTheme.Charcoal, UiTheme.CharcoalDark);
         _btnPause.Click += async (_, _) => await TogglePauseAsync().ConfigureAwait(true);
-        _btnStop = MakeActionButton("Detener", 96, Color.FromArgb(200, 50, 50), Color.FromArgb(160, 35, 35));
+        _btnStop = MakeActionButton("Detener", 96, UiTheme.Danger, UiTheme.DangerDark);
         _btnStop.Click += async (_, _) => await StopAsync().ConfigureAwait(true);
         _btnClear = MakeOutlineButton("Limpiar", 92);
         _btnClear.Click += (_, _) =>
@@ -371,15 +373,17 @@ public sealed class TraceForm : Form
         _grid.AlternatingRowsDefaultCellStyle.Font = gridFont;
         _grid.ColumnHeadersDefaultCellStyle.Font = UiTheme.UiFont(8.25f, FontStyle.Bold);
         _grid.RowTemplate.Height = 22;
+        // «Evento» lleva nombres largos de Extended Events (sql_statement_completed, sql_batch_completed):
+        // necesita más ancho que antes para no verse cortado.
         _grid.Columns.Add(Col(nameof(SqlTraceEvent.Timestamp), "Hora", 11, 90, "HH:mm:ss.fff"));
         _grid.Columns.Add(Col(nameof(SqlTraceEvent.Category), "Categoría", 14, 100));
-        _grid.Columns.Add(Col(nameof(SqlTraceEvent.EventName), "Evento", 12, 80));
+        _grid.Columns.Add(Col(nameof(SqlTraceEvent.EventName), "Evento", 18, 150));
         _grid.Columns.Add(Col(nameof(SqlTraceEvent.Severity), "Sev", 5, 36));
         _grid.Columns.Add(Col(nameof(SqlTraceEvent.DurationMs), "ms", 5, 36));
-        _grid.Columns.Add(Col(nameof(SqlTraceEvent.DatabaseName), "Base", 11, 70));
+        _grid.Columns.Add(Col(nameof(SqlTraceEvent.DatabaseName), "Base", 10, 70));
         _grid.Columns.Add(Col(nameof(SqlTraceEvent.ClientHost), "PC", 10, 70));
-        _grid.Columns.Add(Col(nameof(SqlTraceEvent.LoginName), "Login", 11, 70));
-        _grid.Columns.Add(Col(nameof(SqlTraceEvent.Message), "Mensaje / SQL", 28, 110));
+        _grid.Columns.Add(Col(nameof(SqlTraceEvent.LoginName), "Login", 9, 70));
+        _grid.Columns.Add(Col(nameof(SqlTraceEvent.Message), "Mensaje / SQL", 25, 110));
         _grid.SelectionChanged += (_, _) => ShowSelectedDetail();
         _grid.CellFormatting += Grid_CellFormatting;
 
@@ -408,8 +412,8 @@ public sealed class TraceForm : Form
             MinimumSize = new Size(0, 220)
         };
         outer.RowStyles.Add(new RowStyle(SizeType.Absolute, 20f));
-        outer.RowStyles.Add(new RowStyle(SizeType.Percent, 58f));   // análisis IA (bloque clicable)
-        outer.RowStyles.Add(new RowStyle(SizeType.Percent, 42f));   // detalle técnico
+        outer.RowStyles.Add(new RowStyle(SizeType.Percent, 60f));   // análisis IA (bloque clicable)
+        outer.RowStyles.Add(new RowStyle(SizeType.Percent, 40f));   // detalle técnico
 
         outer.Controls.Add(new Label
         {
@@ -450,8 +454,10 @@ public sealed class TraceForm : Form
             Margin = Padding.Empty,
             Padding = Padding.Empty
         };
+        // Columna de «Ampliar» AutoSize (no 70 px fijos): al abrir la ventana en un monitor con otro
+        // escalado, WinForms achicaba esa última columna y el texto quedaba cortado («Ampl»).
         aiHeader.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
-        aiHeader.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 70f));
+        aiHeader.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         _lblAiTitle = new Label
         {
             Text = "Análisis IA",
@@ -466,10 +472,11 @@ public sealed class TraceForm : Form
         _btnExpandAi = new Label
         {
             Text = "Ampliar",
+            AutoSize = true,
             Dock = DockStyle.Fill,
             TextAlign = ContentAlignment.MiddleRight,
             Font = UiTheme.UiFont(8.5f, FontStyle.Underline),
-            ForeColor = Color.FromArgb(91, 74, 183),
+            ForeColor = UiTheme.Primary,
             BackColor = Color.Transparent,
             Cursor = Cursors.Hand,
             Padding = new Padding(0, 0, 4, 0),
@@ -479,12 +486,12 @@ public sealed class TraceForm : Form
         _btnExpandAi.MouseEnter += (_, _) =>
         {
             if (_btnExpandAi.Enabled)
-                _btnExpandAi.ForeColor = Color.FromArgb(68, 54, 153);
+                _btnExpandAi.ForeColor = UiTheme.PrimaryDark;
         };
         _btnExpandAi.MouseLeave += (_, _) =>
         {
             _btnExpandAi.ForeColor = _btnExpandAi.Enabled
-                ? Color.FromArgb(91, 74, 183)
+                ? UiTheme.Primary
                 : UiTheme.TextMuted;
         };
         aiHeader.Controls.Add(_lblAiTitle, 0, 0);
@@ -495,7 +502,7 @@ public sealed class TraceForm : Form
             Dock = DockStyle.Fill,
             AutoScroll = true,
             BackColor = Color.Transparent,
-            Padding = new Padding(4, 6, 4, 4),
+            Padding = new Padding(4, 4, 4, 2),
             Cursor = Cursors.Hand
         };
         _aiScroll.Click += async (_, _) => await OnAiBlockClickAsync().ConfigureAwait(true);
@@ -507,7 +514,7 @@ public sealed class TraceForm : Form
             BackColor = Color.Transparent,
             ForeColor = UiTheme.TextMuted,
             Font = UiTheme.UiFont(9.5f),
-            Padding = new Padding(2, 2, 8, 8),
+            Padding = new Padding(2, 2, 8, 4),
             Cursor = Cursors.Hand,
             UseMnemonic = false
         };
@@ -609,7 +616,7 @@ public sealed class TraceForm : Form
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 40f));
 
         var bodyBack = _aiErrorMode
-            ? Color.FromArgb(245, 243, 255)
+            ? UiTheme.PrimarySoft
             : Color.FromArgb(244, 245, 247);
         var scroll = new Panel
         {
@@ -669,6 +676,7 @@ public sealed class TraceForm : Form
 
         dlg.Controls.Add(root);
         dlg.Shown += (_, _) => FitExpandedWidth();
+        UiTheme.PrepareDialog(dlg, 764, 521, 544, 361);
         dlg.ShowDialog(this);
     }
 
@@ -698,10 +706,10 @@ public sealed class TraceForm : Form
         _aiHasResult = isResult;
         _aiResultKey = isResult ? resultKey : null;
         var bg = errorMode
-            ? Color.FromArgb(245, 243, 255)
+            ? UiTheme.PrimarySoft
             : Color.FromArgb(244, 245, 247);
         var titleFg = errorMode
-            ? Color.FromArgb(68, 54, 153)
+            ? UiTheme.PrimaryDark
             : UiTheme.TextMuted;
         var textFg = errorMode
             ? UiTheme.TextPrimary
@@ -731,7 +739,7 @@ public sealed class TraceForm : Form
         _lblAiBody.Cursor = cursor;
         _btnExpandAi.Enabled = _aiHasResult && !_busy;
         _btnExpandAi.ForeColor = _btnExpandAi.Enabled
-            ? Color.FromArgb(91, 74, 183)
+            ? UiTheme.Primary
             : UiTheme.TextMuted;
         _btnExpandAi.Cursor = _btnExpandAi.Enabled ? Cursors.Hand : Cursors.Default;
         _btnExpandAi.Font = UiTheme.UiFont(8.5f, _btnExpandAi.Enabled ? FontStyle.Underline : FontStyle.Regular);
@@ -745,10 +753,10 @@ public sealed class TraceForm : Form
             return;
 
         var bg = errorMode
-            ? Color.FromArgb(245, 243, 255)
+            ? UiTheme.PrimarySoft
             : Color.FromArgb(244, 245, 247);
         var accent = errorMode
-            ? Color.FromArgb(91, 74, 183)
+            ? UiTheme.Primary
             : Color.FromArgb(190, 196, 204);
 
         using var path = UiTheme.RoundedRectangle(r, 8);

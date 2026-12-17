@@ -1,0 +1,31 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Compilar",
+      "type": "shell",
+      "command": "dotnet build SBBackup.sln -c Debug",
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": "$msCompile"
+    },
+    {
+      "label": "Pruebas",
+      "type": "shell",
+      "command": "dotnet test SBBackup.Tests/SBBackup.Tests.csproj",
+      "group": { "kind": "test", "isDefault": true },
+      "problemMatcher": "$msCompile"
+    },
+    {
+      "label": "Ejecutar",
+      "type": "shell",
+      "command": "dotnet run --project SBBackup/SBBackup.csproj",
+      "problemMatcher": "$msCompile"
+    },
+    {
+      "label": "Publicar .exe (un solo archivo)",
+      "type": "shell",
+      "command": "powershell -ExecutionPolicy Bypass -File .\\publicar.ps1",
+      "problemMatcher": []
+    }
+  ]
+}

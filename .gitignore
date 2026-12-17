@@ -1,19 +1,41 @@
-# Build
-bin/
-obj/
-publish/
-publish_nuevo/
+# ── .NET / Visual Studio ─────────────────────────────────────────────────────
+[Bb]in/
+[Oo]bj/
+[Dd]ebug/
+[Rr]elease/
+x64/
+x86/
+.vs/
+*.user
+*.suo
+*.rsuser
+*.userosscache
+*.sln.docstates
+TestResults/
+*.trx
+*.log
+*.nupkg
+.idea/
+
+# ── Salidas locales de este proyecto (se regeneran con publicar.ps1) ───────────
+/publish/
+/publish_nuevo/
+/SBBackup/publish_nuevo/
+/_hashcheck/
+*.exe
+*.7z
 *.zip
 
-# Config local con credenciales
+# ── Secretos y configuración local: NUNCA al repositorio ─────────────────────
+# (los secretos de ST2 viven fuera de la carpeta, en %USERPROFILE%\.st2\secrets.json)
+secrets.json
+*.secrets.json
+!secrets.example.json
 appsettings.local.json
-**/appsettings.local.json
+.env
+.env.*
 
-# IDE
-.vs/
-.vscode/
-*.user
-
-# OS
-Thumbs.db
-Desktop.ini
+# ── Editor ────────────────────────────────────────────────────────────────────
+.vscode/*
+!.vscode/tasks.json
+!.vscode/extensions.json

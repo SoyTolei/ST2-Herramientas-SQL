@@ -4,6 +4,23 @@ namespace SBBackup.Ui;
 
 internal static class CardSection
 {
+    /// <summary>
+    /// Fondo transparente para que se vea el de la tarjeta. Algunos controles (CheckedListBox,
+    /// ListBox, TextBox…) lanzan ArgumentException con Transparent: en ese caso usan el de la tarjeta.
+    /// Antes eso rompía la pantalla "Programar backups automáticos" al abrirla.
+    /// </summary>
+    private static void SetTransparentBackground(Control content)
+    {
+        try
+        {
+            content.BackColor = Color.Transparent;
+        }
+        catch (ArgumentException)
+        {
+            content.BackColor = UiTheme.Surface;
+        }
+    }
+
     public static TableLayoutPanel CreateFill(string title, Control content, Padding? margin = null)
     {
         var outer = new TableLayoutPanel
@@ -39,7 +56,7 @@ internal static class CardSection
         };
         card.Paint += PaintCardBorder;
         content.Dock = DockStyle.Fill;
-        content.BackColor = Color.Transparent;
+        SetTransparentBackground(content);
         card.Controls.Add(content);
         outer.Controls.Add(card, 0, 1);
         return outer;
@@ -202,7 +219,7 @@ internal static class CardSection
         card.Paint += PaintCardBorder;
         content.Dock = DockStyle.Fill;
         content.AutoSize = false;
-        content.BackColor = Color.Transparent;
+        SetTransparentBackground(content);
         if (content is TableLayoutPanel grid)
             grid.AutoSize = false;
         card.Controls.Add(content);
@@ -224,7 +241,7 @@ internal static class CardSection
         card.Paint += PaintCardBorder;
         content.Dock = DockStyle.Top;
         content.AutoSize = true;
-        content.BackColor = Color.Transparent;
+        SetTransparentBackground(content);
         card.Controls.Add(content);
         return card;
     }

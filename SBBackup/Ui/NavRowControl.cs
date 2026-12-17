@@ -93,17 +93,25 @@ internal sealed class NavRowControl : Control
 
         var textLeft = UiTheme.Scale(this, 16);
         var textRight = UiTheme.Scale(this, 40);
-        var titleTop = Subtitle is null ? 0 : UiTheme.Scale(this, 6);
-        var titleH = Subtitle is null ? Height : UiTheme.Scale(this, 20);
-        var titleRect = new Rectangle(textLeft, titleTop, Width - textRight, titleH);
-        TextRenderer.DrawText(g, Title, UiTheme.UiFont(9.75f, FontStyle.Bold), titleRect,
+        var hasSubtitle = !string.IsNullOrWhiteSpace(Subtitle);
+
+        // El bloque título + subtítulo va centrado en vertical: la fila se estira según el alto de la
+        // ventana y, pegado arriba, quedaba un hueco vacío debajo.
+        var titleH = UiTheme.Scale(this, 22);
+        var subH = UiTheme.Scale(this, 18);
+        var overlap = UiTheme.Scale(this, 2);
+        var blockH = hasSubtitle ? titleH + subH - overlap : titleH;
+        var blockTop = Math.Max(0, (Height - blockH) / 2);
+
+        var titleRect = new Rectangle(textLeft, blockTop, Width - textRight, titleH);
+        TextRenderer.DrawText(g, Title, UiTheme.UiFont(10.25f, FontStyle.Bold), titleRect,
             UiTheme.TextPrimary,
             TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
 
-        if (!string.IsNullOrWhiteSpace(Subtitle))
+        if (hasSubtitle)
         {
-            var subRect = new Rectangle(textLeft, UiTheme.Scale(this, 24), Width - textRight, UiTheme.Scale(this, 16));
-            TextRenderer.DrawText(g, Subtitle, UiTheme.UiFont(8.25f), subRect,
+            var subRect = new Rectangle(textLeft, blockTop + titleH - overlap, Width - textRight, subH);
+            TextRenderer.DrawText(g, Subtitle, UiTheme.UiFont(8.75f), subRect,
                 UiTheme.TextMuted,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
         }

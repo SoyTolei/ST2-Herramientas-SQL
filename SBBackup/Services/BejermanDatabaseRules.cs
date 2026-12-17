@@ -75,6 +75,28 @@ internal static class BejermanDatabaseRules
         return linked;
     }
 
+    /// <summary>
+    /// Nombre para mostrar CON la empresa. Los ejercicios sólo traen la descripción
+    /// («Ejercicio Económico Nº 29»), así que en una lista con varias empresas no se sabe de quién son:
+    /// se antepone la razón social («Facilities SA · Ejercicio Económico Nº 29»). En Gestión, Sueldos y
+    /// manager el nombre ya ES la razón social y se deja tal cual.
+    /// </summary>
+    public static string DisplayNameWithCompany(ServerDatabaseRow row)
+    {
+        var nombre = (row.GridNombre ?? "").Trim();
+        var empresa = (row.FriendlyName ?? "").Trim();
+
+        if (nombre.Length == 0)
+            return empresa;
+        if (empresa.Length == 0)
+            return nombre;
+        if (nombre.Contains(empresa, StringComparison.OrdinalIgnoreCase)
+            || empresa.Contains(nombre, StringComparison.OrdinalIgnoreCase))
+            return nombre;
+
+        return $"{empresa} · {nombre}";
+    }
+
     public static string FormatPickerLabel(ServerDatabaseRow row)
     {
         var nombre = (row.GridNombre ?? "").Trim();
@@ -206,13 +228,26 @@ internal static class BejermanDatabaseRules
     }
 
     private static bool LooksLikeExerciseName(string name) =>
-        Regex.IsMatch(name.Trim(), @"\d{4}$");
+        BejermanDatabaseNaming.LooksLikeExerciseName(name);
 
-    private static bool IsContabilidadRow(ServerDatabaseRow row, string physicalName) =>
-        row.IsSbdaLinkedExercise
-        || Regex.IsMatch(physicalName.Trim(), @"^(?i)base\d+$")
-        || LooksLikeExerciseName(physicalName)
-        || string.Equals(row.ProductLine, "Ejercicio Contable", StringComparison.OrdinalIgnoreCase);
+    /// <summary>
+    /// ¿Es base de Contabilidad General (ejercicio)? Misma prioridad que <see cref="AssignBaseKindLabels"/>:
+    /// 1) vinculada a SBDA/SBDP o <c>base#</c>  →  sí.
+    /// 2) prefijo SJ / SBDA / SBDP  →  NO (son Sueldos / Gestión aunque terminen en 4 dígitos).
+    /// 3) recién ahí, forma <c>PREFIJO####</c>.
+    /// </summary>
+    internal static bool IsContabilidadRow(ServerDatabaseRow row, string physicalName)
+    {
+        var n = physicalName.Trim();
+        if (row.IsSbdaLinkedExercise || Regex.IsMatch(n, @"^(?i)base\d+$"))
+            return true;
+
+        if (BejermanDatabaseNaming.HasGestionOrSueldosPrefix(n))
+            return false;
+
+        return LooksLikeExerciseName(n)
+               || string.Equals(row.ProductLine, "Ejercicio Contable", StringComparison.OrdinalIgnoreCase);
+    }
 
     private static string FormatTipoCelda(ServerDatabaseRow row, string managerDbName)
     {
@@ -255,9 +290,7 @@ internal static class BejermanDatabaseRules
 
             // Si EJE no resolvió, al menos mostrar el Nº inferido del nombre de la base.
             var sortN = ExerciseDisplayHelper.ResolveSortNumber(null, n);
-            if (sortN is null
-                && System.Text.RegularExpressions.Regex.Match(n, @"(\d{4})$") is { Success: true } m
-                && int.TryParse(m.Groups[1].Value, out var padded))
+            if (sortN is null && BejermanDatabaseNaming.TryGetFourDigitNumber(n, out var padded))
                 sortN = padded;
 
             return sortN is null ? "" : $"Ejercicio {sortN.Value}";

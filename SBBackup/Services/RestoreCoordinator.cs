@@ -31,6 +31,17 @@ public sealed class RestoreCoordinator
         public string? InstanceCollation { get; set; }
         /// <summary>true = coinciden; false = distintas; null = no se pudo comparar.</summary>
         public bool? CollationMatches { get; set; }
+
+        /// <summary>Versión de SQL Server con la que se hizo el .bak (RESTORE HEADERONLY).</summary>
+        public Version? BackupSqlVersion { get; set; }
+
+        /// <summary>Versión de SQL Server de este servidor.</summary>
+        public Version? ServerSqlVersion { get; set; }
+
+        /// <summary>El backup viene de un SQL más nuevo que el del servidor: NO se puede restaurar.</summary>
+        public bool VersionIncompatible =>
+            BackupSqlVersion is not null && ServerSqlVersion is not null
+            && SqlVersionInfo.IsBackupNewerThanServer(BackupSqlVersion, ServerSqlVersion);
     }
 
     public sealed class RestorePlanItem
@@ -55,6 +66,12 @@ public sealed class RestoreCoordinator
     {
         public int Percent { get; init; }
         public string Status { get; init; } = "";
+
+        /// <summary>
+        /// True durante los ajustes posteriores al RESTORE (BAS, claves, collation): no tienen
+        /// un % real, así que la UI muestra la barra indeterminada en vez de un número.
+        /// </summary>
+        public bool IsPostProcessing { get; init; }
     }
 
     /// <summary>Lee metadatos del .bak sin copiarlo ni preparar la restauración.</summary>
@@ -74,10 +91,22 @@ public sealed class RestoreCoordinator
 
             preview.InstanceCollation = await ReadInstanceCollationAsync(conn, cancellationToken)
                 .ConfigureAwait(false);
+            preview.ServerSqlVersion = await ReadServerVersionAsync(conn, cancellationToken)
+                .ConfigureAwait(false);
 
             if (!await TryPopulateHeaderAsync(conn, localBakPath, preview, cancellationToken).ConfigureAwait(false))
             {
-                preview.PeekNote = "SQL no puede leer el archivo desde esta ruta; se analizará al restaurar.";
+                preview.PeekNote = preview.VersionIncompatible
+                    ? VersionPeekNote(preview)
+                    : "SQL no puede leer el archivo desde esta ruta; se analizará al restaurar.";
+                return preview;
+            }
+
+            // Backup de un SQL más nuevo: se avisa YA (antes de intentar restaurar) y no se sigue leyendo,
+            // porque RESTORE FILELISTONLY/DATABASE fallarían con el error 3169.
+            if (preview.VersionIncompatible)
+            {
+                preview.PeekNote = VersionPeekNote(preview);
                 return preview;
             }
 
@@ -92,7 +121,9 @@ public sealed class RestoreCoordinator
         }
         catch (Exception ex)
         {
-            preview.PeekNote = "No se pudo leer el encabezado: " + ex.Message;
+            preview.PeekNote = SqlErrorExplainer.TryExplain(ex, out var why)
+                ? "No se pudo leer el archivo. " + why.Reason
+                : "No se pudo leer el encabezado del archivo: " + UserMessageSpanish.ShortTechnical(ex);
         }
 
         return preview;
@@ -122,6 +153,17 @@ public sealed class RestoreCoordinator
             var header = await ReadHeaderAsync(masterConnectionString, serverRead, cancellationToken)
                 .ConfigureAwait(false);
             var dbName = header.DatabaseName;
+
+            // Antes de seguir: si el backup es de un SQL más nuevo que este servidor, se corta acá con un
+            // mensaje claro (si no, RESTORE falla después con el error críptico 3169).
+            var serverVersion = await GetServerVersionAsync(masterConnectionString, cancellationToken).ConfigureAwait(false);
+            if (header.SoftwareVersion is { } backupVersion && serverVersion is { } srvVersion
+                && SqlVersionInfo.IsBackupNewerThanServer(backupVersion, srvVersion))
+            {
+                throw new BackupVersionIncompatibleException(
+                    UserMessageSpanish.IncompatibleBackupsMessage([(fileName, backupVersion)], srvVersion));
+            }
+
             var files = await ReadFileListAsync(masterConnectionString, serverRead, cancellationToken).ConfigureAwait(false);
             var exists = await DatabaseExistsAsync(masterConnectionString, dbName, cancellationToken).ConfigureAwait(false);
             var instanceCollation = await GetInstanceCollationAsync(masterConnectionString, cancellationToken)
@@ -225,6 +267,13 @@ public sealed class RestoreCoordinator
                 log.Report($"{item.DatabaseName}: aviso al restablecer acceso multiusuario: {ex.Message}");
             }
         }
+
+        progress?.Report(new RestoreProgress
+        {
+            Percent = 100,
+            Status = $"Aplicando ajustes de «{item.DatabaseName}»…",
+            IsPostProcessing = true
+        });
 
         await ApplyBasServerAsync(masterConnectionString, item.DatabaseName, log, cancellationToken)
             .ConfigureAwait(false);
@@ -517,13 +566,51 @@ public sealed class RestoreCoordinator
             preview.Compressed = GetIntOrNull(r, "Compressed") == 1;
             preview.BackupServerName = GetStringOrNull(r, "ServerName");
             preview.BackupCollation = GetStringOrNull(r, "Collation")?.Trim();
+            preview.BackupSqlVersion = ReadSoftwareVersion(r);
             return true;
         }
-        catch (SqlException)
+        catch (SqlException ex)
         {
+            // En algunas versiones hasta el HEADERONLY de un backup más nuevo falla con 3169:
+            // se rescatan las versiones del propio mensaje de error.
+            foreach (SqlError err in ex.Errors)
+            {
+                if (err.Number == 3169
+                    && SqlVersionInfo.TryParseIncompatibleVersions(err.Message, out var backupV, out var serverV))
+                {
+                    preview.BackupSqlVersion = backupV;
+                    preview.ServerSqlVersion ??= serverV;
+                    break;
+                }
+            }
+
             return false;
         }
     }
+
+    /// <summary>Versión de SQL con la que se hizo el backup (columnas SoftwareVersionMajor/Minor/Build).</summary>
+    private static Version? ReadSoftwareVersion(SqlDataReader r)
+    {
+        var major = GetIntOrNull(r, "SoftwareVersionMajor");
+        if (major is null)
+            return null;
+
+        return new Version(major.Value, GetIntOrNull(r, "SoftwareVersionMinor") ?? 0, GetIntOrNull(r, "SoftwareVersionBuild") ?? 0);
+    }
+
+    private static async Task<Version?> ReadServerVersionAsync(SqlConnection conn, CancellationToken cancellationToken)
+    {
+        await using var cmd = new SqlCommand(
+            "SELECT CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(64));", conn) { CommandTimeout = 30 };
+        var o = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        return o is string s && Version.TryParse(s, out var v) ? v : null;
+    }
+
+    private static string VersionPeekNote(RestoreFilePreview p) =>
+        p.BackupSqlVersion is { } b && p.ServerSqlVersion is { } s
+            ? $"No se puede restaurar: el backup se hizo en {SqlVersionInfo.Describe(b)} y este servidor es {SqlVersionInfo.Describe(s)}. " +
+              "Un backup de una versión más nueva no se restaura en una más vieja."
+            : "No se puede restaurar: el backup viene de una versión de SQL Server más nueva que la de este servidor.";
 
     private static string? GetStringOrNull(SqlDataReader r, string column)
     {
@@ -589,7 +676,7 @@ public sealed class RestoreCoordinator
         return header.DatabaseName;
     }
 
-    private sealed record BackupHeaderInfo(string DatabaseName, string? Collation);
+    private sealed record BackupHeaderInfo(string DatabaseName, string? Collation, Version? SoftwareVersion);
 
     private static async Task<BackupHeaderInfo> ReadHeaderAsync(
         string connectionString,
@@ -610,7 +697,7 @@ public sealed class RestoreCoordinator
         if (string.IsNullOrEmpty(name))
             throw new InvalidOperationException("No se pudo leer el nombre de la base desde el backup.");
 
-        return new BackupHeaderInfo(name, GetStringOrNull(r, "Collation")?.Trim());
+        return new BackupHeaderInfo(name, GetStringOrNull(r, "Collation")?.Trim(), ReadSoftwareVersion(r));
     }
 
     private static async Task<string?> ReadInstanceCollationAsync(SqlConnection conn, CancellationToken cancellationToken)
@@ -623,6 +710,7 @@ public sealed class RestoreCoordinator
         return o as string;
     }
 
+private static async Task<Version?> GetServerVersionAsync(string masterConnectionString, CancellationToken cancellationToken)    {        var builder = new SqlConnectionStringBuilder(masterConnectionString) { InitialCatalog = "master" };        await using var conn = new SqlConnection(builder.ConnectionString);        await conn.OpenAsync(cancellationToken).ConfigureAwait(false);        return await ReadServerVersionAsync(conn, cancellationToken).ConfigureAwait(false);    }
     private static async Task<string?> GetInstanceCollationAsync(
         string masterConnectionString,
         CancellationToken cancellationToken)
@@ -847,3 +935,6 @@ public sealed class RestoreCoordinator
         return name.Trim();
     }
 }
+
+/// <summary>El .bak viene de un SQL Server más nuevo que el del servidor. El mensaje ya está listo para mostrar.</summary>
+public sealed class BackupVersionIncompatibleException(string message) : InvalidOperationException(message);

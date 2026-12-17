@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO.Compression;
 using Microsoft.Data.SqlClient;
 using SBBackup.Models;
@@ -44,48 +45,68 @@ public sealed class BackupCoordinator(TransactionLogService logService)
         var bakPaths = new List<string>();
 
         var total = selected.Count;
-        var stepCount = Math.Max(1, total + 2);
+
+        // El progreso se mide en TRABAJO REAL (bytes), no en «pasos» iguales: una base de 5 GB no
+        // pesa lo mismo que la manager. Hay 2 etapas con avance propio: backup SQL y ZIP.
+        const int stageCount = 2;
+        var dbSizes = await GetDatabaseSizesAsync(
+                masterConnectionString,
+                selected.Select(r => r.PhysicalName).ToList(),
+                cancellationToken)
+            .ConfigureAwait(false);
+        double backupTotal = dbSizes.Sum();
+        double backupDone = 0;
 
         for (var i = 0; i < total; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var row = selected[i];
             var db = row.PhysicalName;
-            ReportProgress(progress, i, stepCount, $"{i + 1}/{total} · {db} — reduciendo log de transacciones…");
-
-            await logService.TryShrinkLogAsync(masterConnectionString, db, log, cancellationToken).ConfigureAwait(false);
-
-            var fileName = $"{SanitizeFileName(db)}_{backupDate}_{bakSuffix}.bak";
-            var userBakPath = Path.Combine(workspaceDir, fileName);
-            ReportProgress(progress, i, stepCount, $"{i + 1}/{total} · {db} — generando .bak (0 %)…", subStep: 0, subStepTotal: 100);
-
             var dbIndex = i;
-            void OnDbPercent(int pct) =>
-                ReportProgress(
-                    progress,
-                    dbIndex,
-                    stepCount,
-                    $"{dbIndex + 1}/{total} · {db} — generando .bak ({pct} %)…",
-                    subStep: pct,
-                    subStepTotal: 100);
+            var dbBytes = (double)dbSizes[i];
+            var doneBefore = backupDone;
+            ReportStage(progress, 0, stageCount, "Backup SQL", doneBefore, backupTotal,
+                $"{i + 1}/{total} · {db} — reduciendo log de transacciones…");
 
-            var accessiblePath = await CreateAccessibleBackupAsync(
-                    masterConnectionString,
-                    db,
-                    userBakPath,
-                    sqlStagingCandidates,
-                    serverHost,
-                    serverIsRemote,
-                    log,
-                    cancellationToken,
-                    OnDbPercent)
-                .ConfigureAwait(false);
-            bakPaths.Add(accessiblePath);
+            // Si algo falla acá, el cartel aclara en qué base ocurrió (sin cambiar el tipo de la excepción).
+            try
+            {
+                await logService.TryShrinkLogAsync(masterConnectionString, db, log, cancellationToken).ConfigureAwait(false);
+
+                var fileName = $"{SanitizeFileName(db)}_{backupDate}_{bakSuffix}.bak";
+                var userBakPath = Path.Combine(workspaceDir, fileName);
+                ReportStage(progress, 0, stageCount, "Backup SQL", doneBefore, backupTotal,
+                    $"{i + 1}/{total} · {db} — generando .bak");
+
+                void OnDbPercent(int pct) =>
+                    ReportStage(progress, 0, stageCount, "Backup SQL",
+                        doneBefore + dbBytes * pct / 100.0, backupTotal,
+                        $"{dbIndex + 1}/{total} · {db} — generando .bak");
+
+                var accessiblePath = await CreateAccessibleBackupAsync(
+                        masterConnectionString,
+                        db,
+                        userBakPath,
+                        sqlStagingCandidates,
+                        serverHost,
+                        serverIsRemote,
+                        log,
+                        cancellationToken,
+                        OnDbPercent)
+                    .ConfigureAwait(false);
+                bakPaths.Add(accessiblePath);
+                backupDone += dbBytes;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                UserMessageSpanish.TagContext(ex, UserMessageSpanish.BackupStepContext(i, total, db));
+                throw;
+            }
         }
 
         if (bakPaths.Count == 0)
         {
-            ReportProgress(progress, stepCount, stepCount, "Listo.", isDone: true);
+            ReportStage(progress, stageCount - 1, stageCount, "Listo", 1, 1, "Listo.", isDone: true);
             return new BackupRunResult
             {
                 OutputDirectory = workspaceDir,
@@ -99,8 +120,26 @@ public sealed class BackupCoordinator(TransactionLogService logService)
         if (File.Exists(zipPath))
             File.Delete(zipPath);
 
-        var zipStep = total;
-        ReportProgress(progress, zipStep, stepCount, $"Finalizando: comprimiendo ZIP ({bakPaths.Count} archivos)…", isFinalizing: true);
+        // Etapa 2: ZIP. Se mide en bytes de .bak ya escritos (antes: por cantidad de archivos).
+        const int zipStage = 1;
+        double zipTotal = 0;
+        foreach (var existing in bakPaths)
+        {
+            try
+            {
+                if (File.Exists(existing))
+                    zipTotal += new FileInfo(existing).Length;
+            }
+            catch
+            {
+                // si no se puede leer el tamaño, el chequeo de existencia de abajo lo reporta
+            }
+        }
+
+        zipTotal = Math.Max(1, zipTotal);
+        double zipDone = 0;
+        ReportStage(progress, zipStage, stageCount, "Comprimiendo ZIP", 0, zipTotal,
+            $"{bakPaths.Count} archivo(s)", isFinalizing: true);
         log.Report($"Creando ZIP: {zipPath}");
         try
         {
@@ -110,14 +149,8 @@ public sealed class BackupCoordinator(TransactionLogService logService)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     var p = bakPaths[zi];
-                    ReportProgress(
-                        progress,
-                        zipStep,
-                        stepCount,
-                        $"Finalizando: comprimiendo ZIP ({zi + 1}/{bakPaths.Count})…",
-                        isFinalizing: true,
-                        subStep: zi,
-                        subStepTotal: bakPaths.Count);
+                    ReportStage(progress, zipStage, stageCount, "Comprimiendo ZIP", zipDone, zipTotal,
+                        $"{zi + 1}/{bakPaths.Count} · {Path.GetFileName(p)}", isFinalizing: true);
                     if (!File.Exists(p))
                     {
                         throw new ZipCreationException(
@@ -133,7 +166,32 @@ public sealed class BackupCoordinator(TransactionLogService logService)
                     var entryName = Path.GetFileName(p);
                     // Fastest: los .bak son binarios (a menudo ya comprimidos por SQL); con Optimal
                     // se tardaba muchísimo y se ganaba poco tamaño. Fastest reduce el tiempo del ZIP drásticamente.
-                    zip.CreateEntryFromFile(p, entryName, CompressionLevel.Fastest);
+                    // Se copia por bloques (en vez de CreateEntryFromFile) para poder informar el avance real.
+                    var entry = zip.CreateEntry(entryName, CompressionLevel.Fastest);
+                    var entryBase = zipDone;
+                    var throttle = Stopwatch.StartNew();
+                    await using (var entryStream = entry.Open())
+                    await using (var source = new FileStream(
+                                     p, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20, useAsync: true))
+                    {
+                        var buffer = new byte[1 << 20];
+                        long copied = 0;
+                        int read;
+                        while ((read = await source.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0)
+                        {
+                            await entryStream.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+                            copied += read;
+                            if (throttle.ElapsedMilliseconds >= 150)
+                            {
+                                throttle.Restart();
+                                ReportStage(progress, zipStage, stageCount, "Comprimiendo ZIP",
+                                    entryBase + copied, zipTotal,
+                                    $"{zi + 1}/{bakPaths.Count} · {entryName}", isFinalizing: true);
+                            }
+                        }
+                    }
+
+                    zipDone = entryBase + new FileInfo(p).Length;
                 }
             }
         }
@@ -169,12 +227,9 @@ public sealed class BackupCoordinator(TransactionLogService logService)
         }
 
         log.Report($"ZIP listo ({bakPaths.Count} archivos). Ubicación: {zipPath}");
-        ReportProgress(
-            progress,
-            total + 1,
-            stepCount,
-            "Finalizando: eliminando archivos .bak (queda solo el ZIP)…",
-            isFinalizing: true);
+        // Fase corta y sin % real: la barra pasa a modo indeterminado en vez de mostrar un número inventado.
+        ReportStage(progress, zipStage, stageCount, "Finalizando", zipTotal, zipTotal,
+            "eliminando archivos .bak temporales (queda solo el ZIP)", isFinalizing: true, indeterminate: true);
 
         WorkspaceFileCleanup.RemoveBakFilesOnly(workspaceDir, bakPaths, log);
 
@@ -190,7 +245,7 @@ public sealed class BackupCoordinator(TransactionLogService logService)
             log.Report("Quedó solo el archivo ZIP en la carpeta de destino.");
         }
 
-        ReportProgress(progress, stepCount, stepCount, "Listo.", isDone: true);
+        ReportStage(progress, zipStage, stageCount, "Listo", 1, 1, "Listo.", isDone: true);
 
         return new BackupRunResult
         {
@@ -565,35 +620,97 @@ public sealed class BackupCoordinator(TransactionLogService logService)
         }
     }
 
-    private static void ReportProgress(
+    /// <summary>
+    /// Informa el avance de UNA etapa en trabajo real (bytes). <c>Percent</c> queda como un general
+    /// aproximado (etapas a partes iguales) sólo para quienes necesitan un número; la barra del
+    /// Backup usa <c>DoneUnits/TotalUnits</c> de la etapa.
+    /// </summary>
+    private static void ReportStage(
         IProgress<BackupProgressUpdate>? progress,
-        int stepIndex,
-        int stepCount,
-        string status,
+        int stageIndex,
+        int stageCount,
+        string stageName,
+        double done,
+        double total,
+        string detail,
         bool isFinalizing = false,
         bool isDone = false,
-        int? subStep = null,
-        int? subStepTotal = null)
+        bool indeterminate = false)
     {
         if (progress is null)
             return;
 
-        double fraction = stepCount <= 0 ? 0 : (double)stepIndex / stepCount;
-        if (subStep is not null && subStepTotal is > 0)
-        {
-            var slice = 1.0 / stepCount;
-            fraction += slice * (subStep.Value + 1) / subStepTotal.Value;
-        }
-
-        var percent = isDone ? 100 : Math.Clamp((int)Math.Round(fraction * 100), 0, 99);
+        var stageFraction = total <= 0 ? 0 : Math.Clamp(done / total, 0, 1);
+        var overall = stageCount <= 0 ? 0 : (stageIndex + stageFraction) / stageCount;
+        var percent = isDone ? 100 : Math.Clamp((int)Math.Round(overall * 100), 0, 99);
         progress.Report(new BackupProgressUpdate
         {
             Percent = percent,
-            Status = status,
-            StepIndex = stepIndex,
-            StepCount = stepCount,
-            IsFinalizing = isFinalizing || isDone
+            Status = detail,
+            StepIndex = stageIndex,
+            StepCount = stageCount,
+            IsFinalizing = isFinalizing || isDone,
+            StageIndex = stageIndex,
+            StageCount = stageCount,
+            StageName = stageName,
+            DoneUnits = done,
+            TotalUnits = total,
+            Indeterminate = indeterminate
         });
+    }
+
+    /// <summary>
+    /// Tamaño de datos de cada base (bytes) para pesar el progreso. Si no se puede leer,
+    /// todas pesan 1 (el avance sigue siendo correcto dentro de cada base).
+    /// </summary>
+    private static async Task<long[]> GetDatabaseSizesAsync(
+        string masterConnectionString,
+        IReadOnlyList<string> databaseNames,
+        CancellationToken cancellationToken)
+    {
+        var all = await ReadDatabaseSizesAsync(masterConnectionString, cancellationToken).ConfigureAwait(false);
+        var sizes = new long[databaseNames.Count];
+        for (var i = 0; i < sizes.Length; i++)
+            sizes[i] = all.TryGetValue(databaseNames[i], out var bytes) && bytes > 0 ? bytes : 1L;
+        return sizes;
+    }
+
+    /// <summary>
+    /// Tamaño de los archivos de DATOS de todas las bases, en una sola consulta (bytes, por nombre de base).
+    /// Devuelve vacío si no se puede leer: es un dato informativo, nunca debe frenar la pantalla.
+    /// </summary>
+    internal static async Task<Dictionary<string, long>> ReadDatabaseSizesAsync(
+        string masterConnectionString,
+        CancellationToken cancellationToken)
+    {
+        var result = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            var builder = new SqlConnectionStringBuilder(masterConnectionString) { InitialCatalog = "master" };
+            await using var conn = new SqlConnection(builder.ConnectionString);
+            await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
+            await using var cmd = new SqlCommand(
+                "SELECT DB_NAME(database_id), SUM(CAST(size AS bigint)) * 8192 " +
+                "FROM sys.master_files WHERE type = 0 GROUP BY database_id;", conn)
+            { CommandTimeout = 30 };
+            await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                if (reader.IsDBNull(0) || reader.IsDBNull(1))
+                    continue;
+                result[reader.GetString(0)] = Convert.ToInt64(reader.GetValue(1));
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            // informativo: sin tamaños la pantalla funciona igual
+        }
+
+        return result;
     }
 
     // SQL emite, por STATS, mensajes como "10 percent processed." (inglés) o

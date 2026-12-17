@@ -344,42 +344,11 @@ public sealed class EjeExerciseLinkService
         return new EjeDatabaseLink(best.EmpCode?.Trim(), best.Descrip);
     }
 
-    private static readonly Regex PrefixAndFourDigits = new(
-        @"^(?<prefix>.+[A-Za-z_])(?<digits>\d{4})$",
-        RegexOptions.Compiled | RegexOptions.CultureInvariant);
-
-    private static readonly Regex PrefixAndTrailingDigits = new(
-        @"^(?<prefix>.+[A-Za-z_])(?<digits>\d+)$",
-        RegexOptions.Compiled | RegexOptions.CultureInvariant);
-
     private static readonly Regex TrailingDigits = new(@"\d+$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
+    // Bejerman usa casi siempre 4 dígitos (FACI0031 → FACI + 0031); ver BejermanDatabaseNaming.
     private static bool TryParseDatabaseParts(string physicalName, out string empPrefix, out string exerciseDigits)
-    {
-        empPrefix = "";
-        exerciseDigits = "";
-        var name = physicalName.Trim();
-        if (name.Length == 0)
-            return false;
-
-        // Bejerman usa casi siempre 4 dígitos (FACI0031 → FACI + 0031).
-        // El patrón antiguo [A-Za-z0-9_]*\d+$ dejaba FACI003 + 1 y no encontraba eje_nroeje.
-        var m4 = PrefixAndFourDigits.Match(name);
-        if (m4.Success)
-        {
-            empPrefix = m4.Groups["prefix"].Value.Trim();
-            exerciseDigits = m4.Groups["digits"].Value.Trim();
-            return empPrefix.Length > 0 && exerciseDigits.Length == 4;
-        }
-
-        var m = PrefixAndTrailingDigits.Match(name);
-        if (!m.Success)
-            return false;
-
-        empPrefix = m.Groups["prefix"].Value.Trim();
-        exerciseDigits = m.Groups["digits"].Value.Trim();
-        return empPrefix.Length > 0 && exerciseDigits.Length > 0;
-    }
+        => BejermanDatabaseNaming.TryParse(physicalName, out empPrefix, out exerciseDigits);
 
     private static bool TryExtractTrailingDigits(string physicalName, out string digits)
     {

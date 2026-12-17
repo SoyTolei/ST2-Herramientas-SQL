@@ -88,7 +88,9 @@ internal static class SqlConnectionHelper
     {
         var key = variant.DataSource;
 
-        if (BejermanSqlDefaults.HasPassword)
+        // Sin la clave estándar (exe compilado sin secrets.json) no tiene sentido probar el login SQL:
+        // se sigue directo con la autenticación de Windows.
+        if (BejermanSqlDefaults.IsConfigured)
         {
             list.Add(new Attempt(
                 prefix + "Intentando conexión con usuario SQL (bejerman, cifrado)",
@@ -273,15 +275,44 @@ internal static class SqlConnectionHelper
     {
         if (last is not null && IsInstanceResolutionFailure(last))
         {
+            var host = GuessHost(server);
+            var instance = GuessInstance(server);
+            var hasPort = StripProtocolPrefix(server).Contains(',', StringComparison.Ordinal);
+            var isLocal = IsLocalHostName(host);
+
+            string tips;
+            if (hasPort)
+            {
+                tips =
+                    "Ya probaste con puerto, así que el SQL Browser no interviene. Revisá:\n" +
+                    "• Que el puerto sea el correcto (en el servidor: SQL Server Configuration Manager → TCP/IP → Puerto TCP)\n" +
+                    "• Que el firewall del servidor permita ese puerto TCP\n" +
+                    "• Que la instancia esté levantada (services.msc → SQL Server (INSTANCIA))\n" +
+                    "• Desde esta PC: Test-NetConnection " + host + " -Port <PUERTO>";
+            }
+            else if (isLocal)
+            {
+                tips =
+                    "Qué probar:\n" +
+                    "• En esta misma PC: .\\" + instance + "  o  localhost\\" + instance + "\n" +
+                    "• Que la instancia esté levantada (services.msc → SQL Server (" + instance + "))\n" +
+                    "• Si el servicio «SQL Server Browser» está detenido, iniciarlo (o conectar por " + host + ",PUERTO)";
+            }
+            else
+            {
+                tips =
+                    "El servidor es remoto y el SQL Browser (UDP 1434) no respondió. Opciones:\n" +
+                    "• Usar el puerto TCP directo: " + host + ",PUERTO  (ej. " + host + ",1433). Esto no necesita SQL Browser\n" +
+                    "• Pedir a sistemas que el servicio «SQL Server Browser» esté en Ejecución y UDP 1434 abierto en el firewall\n" +
+                    "• Verificar el nombre de la instancia (" + instance + ") y que el servidor sea alcanzable desde esta PC\n" +
+                    "• Desde esta PC: Test-NetConnection " + host + " -Port 1433";
+            }
+
             return new InvalidOperationException(
                 "No se encontró la instancia SQL «" + server + "».\n\n" +
-                "Esto suele ser el SQL Browser (UDP 1434) o el nombre de la instancia, " +
+                "Esto suele ser el SQL Browser, el puerto o el nombre de la instancia, " +
                 "no el usuario ni la contraseña.\n\n" +
-                "Qué probar:\n" +
-                "• En esta misma PC: .\\" + GuessInstance(server) + "  o  localhost\\" + GuessInstance(server) + "\n" +
-                "• Si conocés el puerto TCP: " + GuessHost(server) + ",PUERTO  (ej. " + GuessHost(server) + ",1433)\n" +
-                "• En el servidor: servicio «SQL Server Browser» en Ejecución, y firewall permitiendo UDP 1434\n" +
-                "• Confirmar que la instancia está levantada (services.msc → SQL Server (INSTANCIA))",
+                tips,
                 last);
         }
 
@@ -303,16 +334,23 @@ internal static class SqlConnectionHelper
         return "INSTANCIA";
     }
 
-    private static string GuessHost(string server)
+    private static string StripProtocolPrefix(string server)
     {
-        if (TrySplitNamedInstance(server, out var host, out _))
-            return host.Length == 0 ? "SERVIDOR" : host;
         var s = server.Trim();
         foreach (var prefix in new[] { "tcp:", "np:", "lpc:", "admin:" })
         {
             if (s.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
                 s = s[prefix.Length..];
         }
+
+        return s;
+    }
+
+    private static string GuessHost(string server)
+    {
+        if (TrySplitNamedInstance(server, out var host, out _))
+            return host.Length == 0 ? "SERVIDOR" : host;
+        var s = StripProtocolPrefix(server);
 
         var comma = s.IndexOf(',');
         if (comma > 0)

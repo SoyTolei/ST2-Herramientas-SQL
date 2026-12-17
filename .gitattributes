@@ -1,0 +1,20 @@
+# Normaliza los saltos de línea: en el repositorio quedan como LF y Git los adapta en cada PC.
+* text=auto
+
+*.cs        text diff=csharp
+*.csproj    text
+*.props     text
+*.targets   text
+*.json      text
+*.md        text diff=markdown
+*.yml       text
+*.ps1       text
+*.sln       text eol=crlf
+
+# Binarios
+*.png       binary
+*.ico       binary
+*.exe       binary
+*.dll       binary
+*.7z        binary
+*.zip       binary

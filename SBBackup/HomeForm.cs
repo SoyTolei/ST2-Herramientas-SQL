@@ -25,15 +25,15 @@ public sealed class HomeForm : Form
     public HomeForm()
     {
         Text = "ST2 · Herramientas SQL";
-        UiTheme.ApplyDpiAwareScaling(this);
         Font = UiTheme.UiFont();
         BackColor = UiTheme.AppBack;
         StartPosition = FormStartPosition.CenterScreen;
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
         MinimizeBox = true;
+        // Tamaño lógico del área útil (96 DPI); BindFixedFormScreenFit lo ajusta al monitor donde se abre.
+        // Sin Minimum/MaximumSize: es una ventana fija y WinForms los escala mal entre monitores.
         ClientSize = new Size(520, 580);
-        MinimumSize = new Size(480, 540);
         DoubleBuffered = true;
         TryApplyIcon();
         BuildUi();
@@ -52,7 +52,11 @@ public sealed class HomeForm : Form
 
         RefreshConnectionUi();
 
-        UiTheme.BindFixedFormScreenFit(this);
+        // IMPORTANTE: el autoescalado por DPI va DESPUÉS de crear los controles. Si se activa antes,
+        // corre una vez sin hijos, se da por "ya escalado" y los controles (en px lógicos) quedan
+        // chicos frente al texto, que sí crece con el DPI (ventana rara a 125/150 %).
+        UiTheme.ApplyDpiAwareScaling(this);
+        UiTheme.BindFixedFormScreenFit(this, logicalClientWidth: 520, logicalClientHeight: 580);
     }
 
     private void TryApplyIcon() => AppIcon.Apply(this);

@@ -39,8 +39,7 @@ internal static class ExerciseDisplayHelper
             return baseN;
 
         // FACI0031 / PRUEBA0001 → 31 / 1
-        var four = Regex.Match(db, @"(\d{4})$");
-        if (four.Success && int.TryParse(four.Groups[1].Value, out var fourN))
+        if (BejermanDatabaseNaming.TryGetFourDigitNumber(db, out var fourN))
             return fourN;
 
         return null;

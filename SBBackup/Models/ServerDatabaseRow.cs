@@ -17,4 +17,6 @@ public sealed class ServerDatabaseRow
     public string GridNombre { get; set; } = "";
     /// <summary>Nº de ejercicio para ordenar filas de contabilidad (1, 2, 3…).</summary>
     public int? ExerciseSortOrder { get; set; }
+    /// <summary>Tamaño de datos de la base en bytes (sys.master_files); null si no se pudo leer.</summary>
+    public long? SizeBytes { get; set; }
 }

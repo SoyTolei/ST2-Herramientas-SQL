@@ -97,6 +97,15 @@ internal static class SqlFileTransfer
             // seguimos con el intento por SQL
         }
 
+        // xp_cmdshell interpreta metacaracteres de cmd.exe: si el path los trae, no lo ejecutamos.
+        if (serverFilePath.IndexOfAny(['"', '&', '|', '<', '>', '^', '%', '\r', '\n']) >= 0)
+        {
+            log?.Report(
+                $"Quedó un .bak temporal en el servidor ({Path.GetFileName(serverFilePath)}); " +
+                "la ruta tiene caracteres especiales y no se borró automáticamente.");
+            return;
+        }
+
         try
         {
             var builder = new SqlConnectionStringBuilder(masterConnectionString) { InitialCatalog = "master" };

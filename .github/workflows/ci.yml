@@ -1,0 +1,31 @@
+# Compila y corre las pruebas en cada push / pull request.
+# No usa secretos ni genera el .exe de distribución (eso se hace en una PC de confianza con publicar.ps1).
+# Si no querés usar GitHub Actions, se puede borrar esta carpeta (.github) sin afectar nada más.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Restaurar paquetes
+        run: dotnet restore SBBackup.sln
+
+      - name: Compilar
+        run: dotnet build SBBackup.sln -c Release --no-restore
+
+      - name: Pruebas
+        run: dotnet test SBBackup.Tests/SBBackup.Tests.csproj -c Release --no-build --verbosity normal

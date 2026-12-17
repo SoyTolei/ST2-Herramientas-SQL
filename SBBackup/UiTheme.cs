@@ -1,13 +1,14 @@
 using System.Diagnostics;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
+using System.Runtime.CompilerServices;
 using SBBackup.Ui;
 
 namespace SBBackup;
 
 internal static class UiTheme
 {
-    // Paleta Thomson Reuters / Bejerman (naranja corporativo #F35C19, #FF8000)
+    // Paleta corporativa naranja (#F35C19, #FF8000)
     internal static readonly Color AppBack = Color.FromArgb(247, 247, 247);
     internal static readonly Color Surface = Color.White;
     internal static readonly Color HeaderBg = Color.FromArgb(230, 74, 25);
@@ -19,9 +20,14 @@ internal static class UiTheme
     internal static readonly Color PrimaryLight = Color.FromArgb(255, 224, 204);
     internal static readonly Color PrimarySoft = Color.FromArgb(255, 243, 235);
 
-    // Azul distinto del naranja corporativo (Conectar vs acciones de backup)
-    internal static readonly Color Connect = Color.FromArgb(30, 100, 175);
-    internal static readonly Color ConnectDark = Color.FromArgb(22, 78, 138);
+    // Paleta de la app: naranja = acción principal; carbón = acciones secundarias (Conectar,
+    // Probar, IA, Pausar); rojo SOLO para lo destructivo; verde SOLO para estados OK / conectado.
+    internal static readonly Color Charcoal = Color.FromArgb(64, 64, 64);
+    internal static readonly Color CharcoalDark = Color.FromArgb(38, 38, 38);
+
+    // Antes eran azules; "Connect" sigue siendo el nombre usado por los estilos de botón secundario.
+    internal static readonly Color Connect = Charcoal;
+    internal static readonly Color ConnectDark = CharcoalDark;
 
     internal static readonly Color TextPrimary = Color.FromArgb(68, 68, 68);
     internal static readonly Color TextMuted = Color.FromArgb(102, 102, 102);
@@ -66,10 +72,37 @@ internal static class UiTheme
     /// Formularios creados a mano: si se pone AutoScaleMode.Dpi sin AutoScaleDimensions = 96×96,
     /// WinForms usa 6×13 (modo Font) como base y el layout queda borroso / deformado.
     /// </summary>
+    /// <summary>
+    /// Llamar al FINAL del constructor, cuando ya están creados todos los controles.
+    /// (Si se activa antes, el autoescalado corre sin hijos y después los controles quedan en px
+    /// lógicos mientras el texto crece con el DPI: ventana rara a 125/150 %.)
+    /// </summary>
     internal static void ApplyDpiAwareScaling(Form form)
     {
+        EnsureSingleColumnPanelsFill(form);
         form.AutoScaleDimensions = new SizeF(96F, 96F);
         form.AutoScaleMode = AutoScaleMode.Dpi;
+    }
+
+    /// <summary>
+    /// Un TableLayoutPanel de 1 columna sin ColumnStyle tiene la columna AutoSize: se ensancha con
+    /// el contenido y no vuelve a achicarse al reducir la ventana (el contenido se sale por la
+    /// derecha). Les damos 100 % proporcional, salvo a los que son AutoSize a propósito.
+    /// </summary>
+    private static void EnsureSingleColumnPanelsFill(Control root)
+    {
+        foreach (Control child in root.Controls)
+        {
+            if (child is TableLayoutPanel tlp
+                && tlp.ColumnCount == 1
+                && tlp.ColumnStyles.Count == 0
+                && !tlp.AutoSize)
+            {
+                tlp.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            }
+
+            EnsureSingleColumnPanelsFill(child);
+        }
     }
 
     internal static int ScaledCornerRadius(Control control, int logicalRadius = ButtonCornerRadius) =>
@@ -362,8 +395,8 @@ internal static class UiTheme
         b.UseCompatibleTextRendering = false;
         b.MouseEnter += (_, _) =>
         {
-            b.BackColor = Color.FromArgb(232, 248, 242);
-            b.FlatAppearance.BorderColor = Connect;
+            b.BackColor = PrimarySoft;
+            b.FlatAppearance.BorderColor = Primary;
         };
         b.MouseLeave += (_, _) =>
         {
@@ -709,19 +742,13 @@ internal static class UiTheme
         return $"{Math.Max(1, (int)Math.Round(t.TotalSeconds))} seg";
     }
 
-    internal static string FormatProgressStatus(string status, int percent, Stopwatch sw)
-    {
-        var n = Math.Clamp(percent, 0, 100);
-        var timeInfo = " · ⏱ " + FormatDuration(sw.Elapsed) + " transcurrido";
-        if (n is > 1 and < 100 && sw.Elapsed.TotalSeconds >= 3)
-        {
-            var remaining = TimeSpan.FromSeconds(sw.Elapsed.TotalSeconds * (100 - n) / n);
-            if (remaining.TotalSeconds >= 5)
-                timeInfo += " · ~" + FormatDuration(remaining) + " restante";
-        }
-
-        return status + timeInfo;
-    }
+    /// <summary>
+    /// Estado + tiempo transcurrido. Ya NO inventa un «tiempo restante» extrapolando el %
+    /// (era poco fiable cuando las etapas duran distinto); las pantallas con progreso real
+    /// usan <see cref="Ui.ProgressSession"/>, que mide la velocidad y estima con datos.
+    /// </summary>
+    internal static string FormatProgressStatus(string status, int percent, Stopwatch sw) =>
+        status + " · ⏱ " + FormatDuration(sw.Elapsed) + " transcurrido";
 
     internal static void StyleActionButton(
         Button b,
@@ -798,6 +825,8 @@ internal static class UiTheme
         }
 
         form.ClientSize = new Size(w, h);
+        // Tras el autoescalado el contenido pudo acomodarse para otro ancho: re-acomodar ya.
+        form.PerformLayout();
         form.StartPosition = FormStartPosition.Manual;
         form.Location = new Point(
             area.Left + Math.Max(0, (area.Width - form.Width) / 2),
@@ -824,7 +853,11 @@ internal static class UiTheme
     /// AutoScaleMode.Dpi lo multiplica y puede terminar más grande que la pantalla.
     /// Esto la vuelve a acomodar dentro del área de trabajo disponible.
     /// </summary>
-    internal static void EnsureFixedFormFitsScreen(Form form)
+    /// <param name="recenter">
+    /// true: la centra en el monitor (al abrir). false: deja donde está y sólo la empuja hacia adentro
+    /// si se sale del área de trabajo (al arrastrarla entre monitores, para no pelearse con el mouse).
+    /// </param>
+    internal static void EnsureFixedFormFitsScreen(Form form, bool recenter = true)
     {
         if (!form.IsHandleCreated)
             return;
@@ -852,20 +885,120 @@ internal static class UiTheme
                 Math.Min(form.ClientSize.Height, maxH));
         }
 
-        form.Location = new Point(
-            area.Left + Math.Max(0, (area.Width - form.Width) / 2),
-            area.Top + Math.Max(0, (area.Height - form.Height) / 2));
+        if (recenter)
+        {
+            form.Location = new Point(
+                area.Left + Math.Max(0, (area.Width - form.Width) / 2),
+                area.Top + Math.Max(0, (area.Height - form.Height) / 2));
+            return;
+        }
+
+        var x = Math.Clamp(form.Left, area.Left, Math.Max(area.Left, area.Right - form.Width));
+        var y = Math.Clamp(form.Top, area.Top, Math.Max(area.Top, area.Bottom - form.Height));
+        if (x != form.Left || y != form.Top)
+            form.Location = new Point(x, y);
     }
 
-    /// <summary>Reaplica <see cref="EnsureFixedFormFitsScreen"/> al mostrar y al cambiar DPI.</summary>
-    internal static void BindFixedFormScreenFit(Form form)
+    /// <summary>
+    /// Deja una ventana de tamaño fijo con el tamaño correcto para el monitor donde realmente se abre.
+    /// <para>
+    /// El formulario se crea (y autoescala) con el DPI del monitor PRINCIPAL, pero puede abrirse en otro
+    /// monitor con distinto zoom (el que tenga el mouse). Ahí Windows reescala la ventana y queda ~1,25×
+    /// más grande que el diseño, con los controles a escala correcta adentro: las filas que se estiran
+    /// (las de «Herramientas» del Home) quedan enormes y vacías. Al conocer el DPI real (al cargar, al
+    /// mostrar y al arrastrar entre monitores) se fija el área útil en <paramref name="logicalClientWidth"/> ×
+    /// <paramref name="logicalClientHeight"/> píxeles lógicos (@ 96 DPI) por el factor de ese monitor.
+    /// </para>
+    /// </summary>
+    internal static void BindFixedFormScreenFit(Form form, int logicalClientWidth = 0, int logicalClientHeight = 0)
     {
-        void Apply(object? _ = null, EventArgs? __ = null) => EnsureFixedFormFitsScreen(form);
-        form.Shown -= Apply;
-        form.Shown += Apply;
-        form.DpiChanged -= OnDpiChanged;
-        form.DpiChanged += OnDpiChanged;
-        void OnDpiChanged(object? sender, DpiChangedEventArgs e) => Apply();
+        if (logicalClientWidth > 0 && logicalClientHeight > 0)
+        {
+            // Tamaño fijo: un Minimum/MaximumSize (que además WinForms reescala por su cuenta) sólo estorba.
+            form.MinimumSize = Size.Empty;
+            form.MaximumSize = Size.Empty;
+        }
+
+        void Normalize(bool recenter)
+        {
+            if (!form.IsHandleCreated || form.IsDisposed)
+                return;
+            if (logicalClientWidth > 0 && logicalClientHeight > 0)
+            {
+                var want = ScaleSize(form, logicalClientWidth, logicalClientHeight);
+                if (form.ClientSize != want)
+                    form.ClientSize = want;
+            }
+
+            EnsureFixedFormFitsScreen(form, recenter);
+        }
+
+        form.Load += (_, _) => Normalize(recenter: true);
+        form.Shown += (_, _) => Normalize(recenter: true);
+        form.DpiChanged += (_, _) =>
+        {
+            Normalize(recenter: false);
+            // WinForms todavía termina de reescalar los controles después de este evento: se repite ya asentado.
+            if (form.IsHandleCreated)
+                form.BeginInvoke(() => Normalize(recenter: false));
+        };
+    }
+
+    /// <summary>
+    /// Igual que <see cref="BindFixedFormScreenFit"/> para diálogos propios (modales, de tamaño fijo): al cargar
+    /// toma el DPI real del monitor del dueño y fija el área útil en tamaño lógico × factor, centrado en el dueño.
+    /// </summary>
+    internal static void BindDialogSize(
+        Form dialog, int logicalClientWidth, int logicalClientHeight,
+        int logicalMinClientWidth = 0, int logicalMinClientHeight = 0)
+    {
+        void Normalize()
+        {
+            if (!dialog.IsHandleCreated || dialog.IsDisposed)
+                return;
+
+            var area = Screen.FromControl(dialog.Owner ?? dialog).WorkingArea;
+            var w = Math.Min(Scale(dialog, logicalClientWidth), Math.Max(Scale(dialog, 320), area.Width - Scale(dialog, 24)));
+            var h = Math.Min(Scale(dialog, logicalClientHeight), Math.Max(Scale(dialog, 240), area.Height - Scale(dialog, 32)));
+            var want = new Size(w, h);
+
+            // Un mínimo viejo (en px de otro monitor) no debe frenar el nuevo tamaño.
+            dialog.MinimumSize = Size.Empty;
+            if (dialog.ClientSize != want)
+                dialog.ClientSize = want;
+
+            if (logicalMinClientWidth > 0 || logicalMinClientHeight > 0)
+            {
+                // MinimumSize es tamaño EXTERNO: se suma el marco al área útil mínima.
+                var chrome = new Size(dialog.Width - dialog.ClientSize.Width, dialog.Height - dialog.ClientSize.Height);
+                dialog.MinimumSize = new Size(
+                    chrome.Width + Math.Min(w, Scale(dialog, logicalMinClientWidth)),
+                    chrome.Height + Math.Min(h, Scale(dialog, logicalMinClientHeight)));
+            }
+
+            var anchor = dialog.Owner is { IsDisposed: false } owner ? owner.Bounds : area;
+            var x = anchor.Left + (anchor.Width - dialog.Width) / 2;
+            var y = anchor.Top + (anchor.Height - dialog.Height) / 2;
+            dialog.Location = new Point(
+                Math.Clamp(x, area.Left, Math.Max(area.Left, area.Right - dialog.Width)),
+                Math.Clamp(y, area.Top, Math.Max(area.Top, area.Bottom - dialog.Height)));
+        }
+
+        dialog.Load += (_, _) => Normalize();
+        dialog.DpiChanged += (_, _) => dialog.BeginInvoke(Normalize);
+    }
+
+    /// <summary>
+    /// Deja un diálogo armado a mano (sin diseñador) listo para cualquier monitor: autoescala por DPI de sus
+    /// controles y tamaño = lógico × zoom del monitor donde se abre. Llamar después de agregarle los controles,
+    /// justo antes de <c>ShowDialog</c>. Los tamaños son píxeles lógicos (@ 96 DPI) del ÁREA ÚTIL.
+    /// </summary>
+    internal static void PrepareDialog(
+        Form dialog, int logicalClientWidth, int logicalClientHeight,
+        int logicalMinClientWidth = 0, int logicalMinClientHeight = 0)
+    {
+        ApplyDpiAwareScaling(dialog);
+        BindDialogSize(dialog, logicalClientWidth, logicalClientHeight, logicalMinClientWidth, logicalMinClientHeight);
     }
 
     internal static Label CreateConnectionStatusLabel(bool centered = false)
@@ -1075,6 +1208,124 @@ internal static class UiTheme
         g.RowHeadersVisible = false;
         g.CellBorderStyle = DataGridViewCellBorderStyle.SingleHorizontal;
         g.ScrollBars = ScrollBars.Vertical;
+
+        // Con columnas "Fill" y pesos fijos, a 100 % de escala los títulos quedaban cortados ("Tam…").
+        g.HandleCreated += (_, _) => FitColumnMinimumsToHeaders(g);
+        g.DpiChangedAfterParent += (_, _) => FitColumnMinimumsToHeaders(g);
+        g.SizeChanged += (_, _) => FitColumnMinimumsToHeaders(g);
+        g.ColumnAdded += (_, _) => FitColumnMinimumsToHeaders(g);
+
+        // Alto de filas/encabezado según el DPI real y la fuente: con px fijos, a 125 % o más se
+        // recortaban las letras con cola (g, p, j, y).
+        g.HandleCreated += (_, _) => FitGridRowHeight(g);
+        g.DpiChangedAfterParent += (_, _) => FitGridRowHeight(g);
+    }
+
+    /// <summary>Alto lógico (@ 96 DPI) de fila que pidió quien armó la grilla; la primera vez que se lo ve.</summary>
+    private static readonly ConditionalWeakTable<DataGridView, StrongBox<int>> GridBaseRowHeight = new();
+
+    /// <summary>
+    /// Ajusta alto de fila y de encabezado al DPI del control y a la fuente más alta de la grilla.
+    /// El alto lógico que se pidió (<c>RowTemplate.Height</c> antes de mostrarse, típicamente 26 o 22) es el
+    /// mínimo. Llamarlo ANTES de asignar <c>DataSource</c> evita recorrer filas ya creadas.
+    /// </summary>
+    internal static void FitGridRowHeight(DataGridView g, Control? dpiSource = null)
+    {
+        if (g.IsDisposed)
+            return;
+
+        var src = dpiSource ?? g;
+        var baseHeight = GridBaseRowHeight.GetValue(g, grid => new StrongBox<int>(grid.RowTemplate.Height)).Value;
+
+        int MeasureLine(Font font)
+        {
+            if (src.IsHandleCreated)
+            {
+                using var gr = src.CreateGraphics();
+                return TextRenderer.MeasureText(gr, "Ágjy", font, Size.Empty, TextFormatFlags.NoPadding).Height;
+            }
+
+            return TextRenderer.MeasureText("Ágjy", font, Size.Empty, TextFormatFlags.NoPadding).Height;
+        }
+
+        var cellFont = g.DefaultCellStyle.Font ?? g.Font;
+        var tallest = MeasureLine(cellFont);
+        foreach (DataGridViewColumn c in g.Columns)
+        {
+            if (c.DefaultCellStyle.Font is { } f)
+                tallest = Math.Max(tallest, MeasureLine(f));
+        }
+
+        var rowH = Math.Max(Scale(src, baseHeight), tallest + g.DefaultCellStyle.Padding.Vertical + Scale(src, 2));
+        if (g.RowTemplate.Height != rowH)
+            g.RowTemplate.Height = rowH;
+        if (g.Rows.Count <= 1000)
+        {
+            foreach (DataGridViewRow r in g.Rows)
+            {
+                if (r.Height != rowH)
+                    r.Height = rowH;
+            }
+        }
+
+        var headerFont = g.ColumnHeadersDefaultCellStyle.Font ?? g.Font;
+        var headerH = Math.Max(Scale(src, GridHeaderHeight),
+            MeasureLine(headerFont) + g.ColumnHeadersDefaultCellStyle.Padding.Vertical + Scale(src, 2));
+        if (g.ColumnHeadersHeight != headerH)
+            g.ColumnHeadersHeight = headerH;
+    }
+
+    /// <summary>Ancho mínimo declarado de cada columna (antes de que lo suba <see cref="FitColumnMinimumsToHeaders"/>).</summary>
+    private static readonly ConditionalWeakTable<DataGridViewColumn, StrongBox<int>> GridColumnBaseMinimum = new();
+
+    /// <summary>
+    /// Sube el ancho mínimo de cada columna hasta que entre su título (con padding y flechita de orden).
+    /// Sólo en grillas "Fill" y sólo si el total entra en el ancho disponible: si no, deja los mínimos
+    /// declarados (preferible un título con «…» a una columna recortada fuera de la grilla).
+    /// </summary>
+    internal static void FitColumnMinimumsToHeaders(DataGridView g)
+    {
+        if (g.IsDisposed || !g.IsHandleCreated || g.Columns.Count == 0 ||
+            g.AutoSizeColumnsMode != DataGridViewAutoSizeColumnsMode.Fill)
+            return;
+
+        var defaultHeaderFont = g.ColumnHeadersDefaultCellStyle.Font ?? g.Font;
+        var padding = g.ColumnHeadersDefaultCellStyle.Padding.Horizontal;
+        var sortGlyph = Scale(g, 16);
+        var baseMin = new int[g.Columns.Count];
+        var wanted = new int[g.Columns.Count];
+        var total = 0;
+
+        using (var gr = g.CreateGraphics())
+        {
+            for (var i = 0; i < g.Columns.Count; i++)
+            {
+                var col = g.Columns[i];
+                baseMin[i] = GridColumnBaseMinimum.GetValue(col, c => new StrongBox<int>(c.MinimumWidth)).Value;
+                var needed = 0;
+                if (col.Visible && !string.IsNullOrEmpty(col.HeaderText))
+                {
+                    // Algunas columnas (p. ej. «Incluir») tienen su propia fuente de encabezado.
+                    var headerFont = col.HeaderCell.Style.Font ?? defaultHeaderFont;
+                    var textW = TextRenderer.MeasureText(gr, col.HeaderText, headerFont, Size.Empty,
+                        TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width;
+                    needed = textW + padding + (col.SortMode == DataGridViewColumnSortMode.NotSortable ? 0 : sortGlyph);
+                }
+
+                wanted[i] = Math.Max(baseMin[i], needed);
+                if (col.Visible)
+                    total += wanted[i];
+            }
+        }
+
+        var available = g.ClientSize.Width - SystemInformation.VerticalScrollBarWidth;
+        var fits = available <= 0 || total <= available;
+        for (var i = 0; i < g.Columns.Count; i++)
+        {
+            var target = fits ? wanted[i] : baseMin[i];
+            if (g.Columns[i].MinimumWidth != target)
+                g.Columns[i].MinimumWidth = target;
+        }
     }
 
     internal static Panel WrapGridFill(DataGridView grid)
@@ -1130,6 +1381,117 @@ internal static class UiTheme
             e.Graphics.DrawPath(pen, path);
         };
         grid.Dock = DockStyle.Fill;
+        shell.Controls.Add(grid);
+        return shell;
+    }
+
+
+    /// <summary>
+    /// Botón de barra de herramientas: la acción principal en naranja relleno y las demás
+    /// con contorno. Tamaño fijo según el texto (con un mínimo).
+    /// </summary>
+    internal static Button CreateToolbarButton(string text, int height, bool primary, int minWidth, bool enabled = true)
+    {
+        var b = new Ui.RoundedActionButton
+        {
+            Text = text,
+            Enabled = enabled,
+            AutoSize = false,
+            Anchor = AnchorStyles.None
+        };
+        StylePickFileButton(b);
+        if (primary)
+        {
+            b.Font = UiFont(9.75f, FontStyle.Bold);
+            b.ForeColor = Color.White;
+            b.SetColors(Primary, PrimaryDark);
+        }
+
+        var w = TextRenderer.MeasureText(
+            text,
+            b.Font,
+            Size.Empty,
+            TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding).Width + 40;
+        b.Size = new Size(Math.Max(w, minWidth), height);
+        b.MinimumSize = b.Size;
+        b.MaximumSize = b.Size;
+        return b;
+    }
+    /// <summary>
+    /// Panel de progreso completo: línea de estado arriba (etapa · detalle · tamaños · tiempo) y la
+    /// barra con su porcentaje abajo. Pensado para usarse con <see cref="Ui.ProgressSession"/>.
+    /// </summary>
+    internal static Panel CreateProgressPanel(
+        out Ui.OrangeProgressBar bar,
+        out Label percentLabel,
+        out Label statusLabel)
+    {
+        var shell = new Panel
+        {
+            Dock = DockStyle.Fill,
+            BackColor = Surface,
+            Padding = new Padding(12, 8, 12, 8),
+            Margin = new Padding(0, 2, 0, 0),
+            MinimumSize = new Size(0, 70)
+        };
+        shell.Paint += (_, e) =>
+        {
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            var rect = new Rectangle(0, 0, shell.Width - 1, shell.Height - 1);
+            using var path = RoundedRectangle(rect, 10);
+            using var pen = new Pen(Border, 1f);
+            e.Graphics.DrawPath(pen, path);
+        };
+
+        var grid = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 2,
+            RowCount = 2,
+            BackColor = Color.Transparent
+        };
+        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 60f));
+        grid.RowStyles.Add(new RowStyle(SizeType.Absolute, 24f));
+        grid.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+
+        statusLabel = new Label
+        {
+            Text = "",
+            Dock = DockStyle.Fill,
+            AutoSize = false,
+            AutoEllipsis = true,
+            TextAlign = ContentAlignment.MiddleLeft,
+            ForeColor = TextMuted,
+            Font = UiFont(9f),
+            BackColor = Color.Transparent,
+            UseCompatibleTextRendering = false
+        };
+        grid.Controls.Add(statusLabel, 0, 0);
+        grid.SetColumnSpan(statusLabel, 2);
+
+        bar = new Ui.OrangeProgressBar
+        {
+            Dock = DockStyle.Fill,
+            Minimum = 0,
+            Maximum = 100,
+            Margin = new Padding(0, 3, 8, 3)
+        };
+
+        percentLabel = new Label
+        {
+            Text = "0 %",
+            Dock = DockStyle.Fill,
+            AutoSize = false,
+            TextAlign = ContentAlignment.MiddleCenter,
+            ForeColor = TextPrimary,
+            Font = UiFont(10f, FontStyle.Bold),
+            BackColor = Color.Transparent,
+            UseCompatibleTextRendering = false
+        };
+
+        grid.Controls.Add(bar, 0, 1);
+        grid.Controls.Add(percentLabel, 1, 1);
         shell.Controls.Add(grid);
         return shell;
     }

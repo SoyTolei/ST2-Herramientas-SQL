@@ -13,6 +13,8 @@
     <AssemblyName>ST2 - Herramientas SQL</AssemblyName>
     <Product>ST2 - Herramientas SQL</Product>
     <AssemblyTitle>ST2 - Herramientas SQL</AssemblyTitle>
+    <!-- Versión que muestra el .exe (Propiedades > Detalles). Mantener alineada con CHANGELOG.md. -->
+    <Version>1.1.0</Version>
     <!-- Icono del .exe: SBBackup\Assets\app.ico (varios tamaños para taskbar nítida) -->
     <ApplicationIcon Condition="Exists('$(MSBuildProjectDirectory)\Assets\app.ico')">Assets\app.ico</ApplicationIcon>
   </PropertyGroup>
@@ -24,6 +26,18 @@
     </None>
     <!-- Embebido: en publish single-file no siempre queda Assets\ junto al .exe -->
     <EmbeddedResource Include="Assets\app.ico" LogicalName="ST2.app.ico" Condition="Exists('$(MSBuildProjectDirectory)\Assets\app.ico')" />
+  </ItemGroup>
+
+  <!-- Secretos locales (clave SQL estándar de Bejerman y API key de IA): NO están en el repositorio.
+       Se incrustan en el .exe desde un archivo por usuario que vive FUERA de la carpeta del proyecto
+       (por defecto %USERPROFILE%\.st2\secrets.json; plantilla: secrets.example.json). Si el archivo no existe
+       el proyecto compila igual y esos valores quedan vacíos (ver Services\LocalSecrets.cs).
+       Otra ruta:  dotnet build -p:St2SecretsFile=C:\ruta\secrets.json  -->
+  <PropertyGroup>
+    <St2SecretsFile Condition="'$(St2SecretsFile)' == ''">$(USERPROFILE)\.st2\secrets.json</St2SecretsFile>
+  </PropertyGroup>
+  <ItemGroup Condition="Exists('$(St2SecretsFile)')">
+    <EmbeddedResource Include="$(St2SecretsFile)" LogicalName="ST2.secrets.json" Link="secrets.json" />
   </ItemGroup>
 
   <!-- Publicación: un solo .exe, sin .NET instalado en la PC del usuario -->
@@ -40,6 +54,11 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.Data.SqlClient" Version="7.0.1" />
+  </ItemGroup>
+
+  <!-- Permite que SBBackup.Tests pruebe las clases internal (parseo de nombres, etc.) -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="SBBackup.Tests" />
   </ItemGroup>
 
   <ItemGroup>

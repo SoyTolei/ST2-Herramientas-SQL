@@ -17,7 +17,6 @@ internal sealed class LoginForm : Form
     public LoginForm()
     {
         Text = "ST2 · Acceso";
-        UiTheme.ApplyDpiAwareScaling(this);
         Font = UiTheme.UiFont();
         BackColor = UiTheme.AppBack;
         FormBorderStyle = FormBorderStyle.FixedSingle;
@@ -25,9 +24,9 @@ internal sealed class LoginForm : Form
         MaximizeBox = false;
         MinimizeBox = false;
         ShowInTaskbar = true;
-        ClientSize = new Size(400, 282);
-        MinimumSize = new Size(400, 282);
-        MaximumSize = new Size(400, 282);
+        // Tamaño lógico del área útil (96 DPI). OJO: Minimum/MaximumSize miden la ventana COMPLETA
+        // (con borde y barra de título), por eso no se usan acá: recortaban el contenido.
+        ClientSize = new Size(420, 320);
         DoubleBuffered = true;
         KeyPreview = true;
         KeyDown += (_, e) =>
@@ -40,6 +39,10 @@ internal sealed class LoginForm : Form
         };
         AppIcon.Apply(this);
         BuildUi();
+
+        // Después de crear los controles (ver comentario en HomeForm).
+        UiTheme.ApplyDpiAwareScaling(this);
+        UiTheme.BindFixedFormScreenFit(this, logicalClientWidth: 420, logicalClientHeight: 320);
     }
 
     private void BuildUi()
@@ -216,23 +219,20 @@ internal sealed class LoginForm : Form
             Height = 32,
             BackColor = Color.Transparent,
             Margin = new Padding(0, 8, 0, 0),
-            MinimumSize = new Size(340, 32)
+            Dock = DockStyle.Fill
         };
 
+        // Dock = Right (no Anchor + Resize manual): escala bien con el DPI. Con Anchor el botón
+        // se achicaba a un cuadrado al escalar a 125/150 %.
         _btnEnter = new Button
         {
             Text = "Ingresar",
-            Size = new Size(116, 32),
-            Anchor = AnchorStyles.Top | AnchorStyles.Right
+            Width = 116,
+            Dock = DockStyle.Right
         };
         StyleLoginPrimaryButton(_btnEnter);
         _btnEnter.Click += (_, _) => TryEnter();
         btnRow.Controls.Add(_btnEnter);
-        btnRow.Resize += (_, _) =>
-        {
-            _btnEnter.Top = 0;
-            _btnEnter.Left = Math.Max(0, btnRow.ClientSize.Width - _btnEnter.Width);
-        };
         cardInner.Controls.Add(btnRow, 0, 4);
 
         return CardSection.CreateInlineBarTop(cardInner, new Padding(14, 12, 14, 10));
@@ -257,17 +257,17 @@ internal sealed class LoginForm : Form
     {
         b.FlatStyle = FlatStyle.Flat;
         b.FlatAppearance.BorderSize = 0;
-        b.BackColor = UiTheme.Connect;
+        b.BackColor = UiTheme.Primary;
         b.ForeColor = Color.White;
-        b.Font = UiTheme.UiFont(9.5f);
+        b.Font = UiTheme.UiFont(9.5f, FontStyle.Bold);
         b.Cursor = Cursors.Hand;
         b.Padding = Padding.Empty;
         b.Margin = Padding.Empty;
         b.TextAlign = ContentAlignment.MiddleCenter;
         b.UseVisualStyleBackColor = false;
         b.UseCompatibleTextRendering = false;
-        b.MouseEnter += (_, _) => b.BackColor = UiTheme.ConnectDark;
-        b.MouseLeave += (_, _) => b.BackColor = UiTheme.Connect;
+        b.MouseEnter += (_, _) => b.BackColor = UiTheme.PrimaryDark;
+        b.MouseLeave += (_, _) => b.BackColor = UiTheme.Primary;
     }
 
     private void TryEnter()

@@ -20,12 +20,17 @@ public sealed class QueryForm : Form
     private readonly BackupCoordinator _backup = new(new TransactionLogService());
 
     private Label _lblConnStatus = null!;
-    private WheelSafeComboBox _cmbEmpresa = null!;
-    private WheelSafeComboBox _cmbDatabase = null!;
-    private DataGridView _grid = null!;
+    private DatabasePicker _picker = null!;
+    private Panel _targetBar = null!;
+    private Label _lblTargetTag = null!;
+    private bool _hasTarget;
     private Label _lblTargetDb = null!;
-    private bool _suspendEmpresaFilter;
-    private bool _pinningManager;
+    private Panel _analysisStrip = null!;
+    private Label _lblAnalysisSummary = null!;
+    private Label _lblAnalysisWarn = null!;
+    private int _analysisSeverity; // 0 = neutro, 1 = modifica datos, 2 = hay avisos
+    private readonly System.Windows.Forms.Timer _analysisTimer = new();
+    private ProgressSession _progressSession = null!;
     private Button _btnLoadSql = null!;
     private Button _btnFrequent = null!;
     private Button _btnExplainScript = null!;
@@ -43,25 +48,13 @@ public sealed class QueryForm : Form
     private Label _lblStatus = null!;
     private OrangeProgressBar _progress = null!;
     private Label _lblPercent = null!;
-    private readonly Stopwatch _sw = new();
     private bool _running;
     private string? _lastBackupPath;
-
-    private sealed record EmpresaOption(string? Code, string Label)
-    {
-        public override string ToString() => Label;
-    }
-
-    private sealed record DatabaseOption(ServerDatabaseRow Row, string Label)
-    {
-        public override string ToString() => Label;
-    }
 
     public QueryForm()
     {
         _bejermanCatalog = new BejermanDatabaseCatalogBuilder(_config);
         Text = "ST2 · Aplicar Script/Query";
-        UiTheme.ApplyDpiAwareScaling(this);
         AppIcon.Apply(this);
         Font = UiTheme.UiFont();
         BackColor = UiTheme.AppBack;
@@ -71,6 +64,9 @@ public sealed class QueryForm : Form
         MaximizeBox = true;
         MinimumSize = new Size(720, 620);
         BuildUi();
+
+        // Autoescalado por DPI DESPUÉS de crear los controles (ver comentario en HomeForm).
+        UiTheme.ApplyDpiAwareScaling(this);
     }
 
     private void BuildUi()
@@ -96,28 +92,17 @@ public sealed class QueryForm : Form
         };
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 22f));   // conexión
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 140f));  // base destino
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 128f));  // base destino (selector + barra de destino)
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));   // editor SQL
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 22f));   // aviso backup
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 82f));   // acción + progreso
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 78f));   // análisis en vivo del script
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 138f));  // acción + progreso
 
         _lblConnStatus = UiTheme.CreateConnectionStatusLabel();
         root.Controls.Add(_lblConnStatus, 0, 0);
 
         root.Controls.Add(BuildDatabaseSection(), 0, 1);
         root.Controls.Add(BuildScriptSection(), 0, 2);
-
-        root.Controls.Add(new Label
-        {
-            Text = "Si la query modifica datos, se te preguntará si querés hacer un backup de la base antes de aplicarla.",
-            Dock = DockStyle.Fill,
-            TextAlign = ContentAlignment.MiddleLeft,
-            ForeColor = UiTheme.TextMuted,
-            Font = UiTheme.UiFont(8.5f, FontStyle.Italic),
-            BackColor = Color.Transparent,
-            Margin = new Padding(2, 0, 0, 0)
-        }, 0, 3);
-
+        root.Controls.Add(BuildAnalysisStrip(), 0, 3);
         root.Controls.Add(BuildActionBar(), 0, 4);
 
         shell.Controls.Add(root, 0, 1);
@@ -127,13 +112,161 @@ public sealed class QueryForm : Form
         {
             _ai.Dispose();
             _frequentMenu?.Dispose();
+            _analysisTimer.Dispose();
+            _progressSession.Dispose();
         };
 
         Shown += async (_, _) =>
         {
             await ApplySessionStateAsync().ConfigureAwait(true);
         };
-        UiTheme.BindSubFormScreenSizing(this, 820, 700);
+        UiTheme.BindSubFormScreenSizing(this, 820, 760);
+    }
+
+    // ───────────────────────── análisis en vivo del script ─────────────────────────
+
+    private Control BuildAnalysisStrip()
+    {
+        _analysisStrip = new Panel
+        {
+            Dock = DockStyle.Fill,
+            BackColor = Color.Transparent,
+            Padding = new Padding(14, 5, 10, 5),
+            Margin = new Padding(0, 0, 0, 6)
+        };
+        _analysisStrip.Paint += (_, e) =>
+        {
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            var r = new Rectangle(0, 0, _analysisStrip.Width - 1, _analysisStrip.Height - 1);
+            if (r.Width <= 4)
+                return;
+            var (bg, accent) = _analysisSeverity switch
+            {
+                2 => (Color.FromArgb(254, 242, 242), UiTheme.Danger),
+                1 => (UiTheme.PrimarySoft, UiTheme.Primary),
+                _ => (Color.FromArgb(246, 246, 246), Color.FromArgb(190, 190, 190))
+            };
+            using var path = UiTheme.RoundedRectangle(r, 8);
+            using var fill = new SolidBrush(bg);
+            e.Graphics.FillPath(fill, path);
+            using var pen = new Pen(Color.FromArgb(70, accent), 1f);
+            e.Graphics.DrawPath(pen, path);
+            using var stripe = new SolidBrush(accent);
+            var state = e.Graphics.Save();
+            e.Graphics.SetClip(path);
+            e.Graphics.FillRectangle(stripe, 0, 0, 5, _analysisStrip.Height);
+            e.Graphics.Restore(state);
+        };
+
+        var lay = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 2,
+            BackColor = Color.Transparent,
+            Margin = Padding.Empty
+        };
+        lay.RowStyles.Add(new RowStyle(SizeType.Absolute, 20f));
+        lay.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+
+        _lblAnalysisSummary = new Label
+        {
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.MiddleLeft,
+            AutoEllipsis = true,
+            ForeColor = UiTheme.TextMuted,
+            Font = UiTheme.UiFont(9f),
+            BackColor = Color.Transparent,
+            UseCompatibleTextRendering = false
+        };
+        _lblAnalysisWarn = new Label
+        {
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.TopLeft,
+            ForeColor = UiTheme.Danger,
+            Font = UiTheme.UiFont(9f, FontStyle.Bold),
+            BackColor = Color.Transparent,
+            UseCompatibleTextRendering = false
+        };
+        lay.Controls.Add(_lblAnalysisSummary, 0, 0);
+        lay.Controls.Add(_lblAnalysisWarn, 0, 1);
+        _analysisStrip.Controls.Add(lay);
+
+        // Debounce: no analiza en cada tecla (los scripts pueden ser largos).
+        _analysisTimer.Interval = 350;
+        _analysisTimer.Tick += (_, _) =>
+        {
+            _analysisTimer.Stop();
+            UpdateAnalysisStrip();
+        };
+
+        UpdateAnalysisStrip();
+        return _analysisStrip;
+    }
+
+    private void ScheduleAnalysisUpdate()
+    {
+        _analysisTimer.Stop();
+        _analysisTimer.Start();
+    }
+
+    private void UpdateAnalysisStrip()
+    {
+        if (_lblAnalysisSummary is null)
+            return;
+
+        var sql = _txtSql?.Text ?? "";
+        if (string.IsNullOrWhiteSpace(sql))
+        {
+            _analysisSeverity = 0;
+            _lblAnalysisSummary.Text = "Pegá o escribí un script: acá vas a ver qué hace antes de ejecutarlo.";
+            _lblAnalysisSummary.ForeColor = UiTheme.TextMuted;
+            _lblAnalysisWarn.Text = "";
+            _analysisStrip.Invalidate();
+            return;
+        }
+
+        var a = QueryAnalyzer.Analyze(sql);
+        var lines = sql.Count(c => c == '\n') + 1;
+        var parts = new List<string>
+        {
+            lines == 1 ? "1 línea" : $"{lines} líneas",
+            a.StatementCount == 1 ? "1 sentencia" : $"{a.StatementCount} sentencias"
+        };
+
+        var ops = a.Operations.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (ops.Count > 0)
+            parts.Add(string.Join(", ", ops));
+
+        if (a.Tables.Count > 0)
+        {
+            var tables = a.Tables.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            parts.Add("tablas: " + string.Join(", ", tables.Take(3)) + (tables.Count > 3 ? $" (+{tables.Count - 3})" : ""));
+        }
+
+        parts.Add(a.HasModifications
+            ? "modifica datos: se te ofrecerá un backup antes"
+            : "solo lectura");
+
+        _lblAnalysisSummary.Text = string.Join("  ·  ", parts);
+
+        if (a.Warnings.Count > 0)
+        {
+            _analysisSeverity = 2;
+            var shown = a.Warnings.Take(2).Select(w => "⚠ " + w).ToList();
+            if (a.Warnings.Count > 2)
+                shown[^1] += $"  (+{a.Warnings.Count - 2} aviso{(a.Warnings.Count - 2 == 1 ? "" : "s")} más)";
+            _lblAnalysisWarn.Text = string.Join("\r\n", shown);
+            _lblAnalysisSummary.ForeColor = UiTheme.TextPrimary;
+        }
+        else
+        {
+            _analysisSeverity = a.HasModifications ? 1 : 0;
+            _lblAnalysisWarn.Text = "";
+            _lblAnalysisSummary.ForeColor = a.HasModifications ? UiTheme.PrimaryDark : UiTheme.TextMuted;
+        }
+
+        _analysisStrip.Invalidate();
     }
 
     private Control BuildDatabaseSection()
@@ -146,457 +279,140 @@ public sealed class QueryForm : Form
             BackColor = Color.Transparent,
             Margin = new Padding(0, 2, 0, 0)
         };
-        host.RowStyles.Add(new RowStyle(SizeType.Absolute, 70f));
+        host.RowStyles.Add(new RowStyle(SizeType.Absolute, 52f));
         host.RowStyles.Add(new RowStyle(SizeType.Absolute, 38f));
 
-        // Se conserva internamente en "Todas" para reutilizar el catálogo existente,
-        // pero la elección visible se hace directamente por base.
-        _cmbEmpresa = new WheelSafeComboBox
-        {
-            DropDownStyle = ComboBoxStyle.DropDownList,
-            Visible = false
-        };
-        _cmbEmpresa.Items.Add(new EmpresaOption(null, "Todas"));
-        _cmbEmpresa.SelectedIndex = 0;
-
-        var databasePanel = new Panel
+        // Selector con buscador: nunca arranca con una base elegida (hay que elegirla a propósito).
+        var pickerPanel = new Panel
         {
             Dock = DockStyle.Fill,
             BackColor = UiTheme.Surface,
-            Padding = new Padding(10, 7, 10, 7),
+            Padding = new Padding(10, 8, 10, 8),
             Margin = new Padding(0, 0, 0, 4)
         };
-        var databaseLayout = new TableLayoutPanel
+        _picker = new DatabasePicker
         {
             Dock = DockStyle.Fill,
-            ColumnCount = 1,
-            RowCount = 2,
-            BackColor = Color.Transparent,
-            Margin = Padding.Empty
-        };
-        databaseLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 18f));
-        databaseLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 32f));
-        databaseLayout.Controls.Add(new Label
-        {
-            Text = "Seleccioná la base",
-            Dock = DockStyle.Fill,
-            TextAlign = ContentAlignment.BottomLeft,
-            ForeColor = UiTheme.TextMuted,
-            Font = UiTheme.UiFont(9.25f, FontStyle.Bold),
-            Padding = new Padding(2, 0, 0, 2)
-        }, 0, 0);
-
-        _cmbDatabase = new WheelSafeComboBox
-        {
-            Dock = DockStyle.Fill,
-            DropDownStyle = ComboBoxStyle.DropDownList,
             Enabled = false
         };
-        UiTheme.StyleEmpresaCombo(_cmbDatabase);
-        _cmbDatabase.SelectedIndexChanged += (_, _) =>
+        _picker.SelectionChanged += (_, _) =>
         {
             ApplySelectedDatabaseToSql();
             UpdateTargetDatabaseLabel();
             UpdateRunEnabled();
         };
-        databaseLayout.Controls.Add(_cmbDatabase, 0, 1);
-        databasePanel.Controls.Add(databaseLayout);
-        host.Controls.Add(databasePanel, 0, 0);
+        pickerPanel.Controls.Add(_picker);
+        host.Controls.Add(pickerPanel, 0, 0);
 
-        var targetBar = new Panel
+        // Barra de destino: siempre dice dónde va a correr el script.
+        _targetBar = new Panel
         {
             Dock = DockStyle.Fill,
-            BackColor = UiTheme.IncludeYesBg,
+            BackColor = UiTheme.Surface,
             Padding = new Padding(10, 4, 10, 4),
             Margin = new Padding(0, 0, 0, 4)
         };
-        targetBar.Paint += (_, e) =>
+        _targetBar.Paint += (_, e) =>
         {
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            var r = new Rectangle(0, 0, targetBar.Width - 1, targetBar.Height - 1);
+            var r = new Rectangle(0, 0, _targetBar.Width - 1, _targetBar.Height - 1);
             if (r.Width <= 4)
                 return;
             using var path = UiTheme.RoundedRectangle(r, 8);
-            using var fill = new SolidBrush(UiTheme.IncludeYesBg);
+            using var fill = new SolidBrush(_hasTarget ? UiTheme.PrimarySoft : Color.FromArgb(246, 246, 246));
             e.Graphics.FillPath(fill, path);
-            using var pen = new Pen(UiTheme.IncludeYesFg, 1f);
+            using var pen = new Pen(_hasTarget ? UiTheme.Primary : UiTheme.Border, 1f);
             e.Graphics.DrawPath(pen, path);
+        };
+
+        var targetLayout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 2,
+            RowCount = 1,
+            BackColor = Color.Transparent,
+            Margin = Padding.Empty
+        };
+        targetLayout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        targetLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+        targetLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+
+        _lblTargetTag = new Label
+        {
+            AutoSize = true,
+            Anchor = AnchorStyles.Left,
+            Margin = new Padding(0, 0, 10, 0),
+            Padding = new Padding(9, 2, 9, 2),
+            Font = UiTheme.UiFont(8.5f, FontStyle.Bold),
+            ForeColor = Color.White,
+            BackColor = UiTheme.Charcoal,
+            Visible = false,
+            UseCompatibleTextRendering = false
         };
         _lblTargetDb = new Label
         {
-            Text = "Base a ejecutar: (ninguna seleccionada)",
+            Text = "Todavía no elegiste la base.",
             Dock = DockStyle.Fill,
             TextAlign = ContentAlignment.MiddleLeft,
-            ForeColor = UiTheme.IncludeYesFg,
+            ForeColor = UiTheme.TextMuted,
             Font = UiTheme.UiFont(10f, FontStyle.Bold),
             BackColor = Color.Transparent,
-            Padding = new Padding(2, 0, 0, 0),
-            AutoEllipsis = true
+            AutoEllipsis = true,
+            UseCompatibleTextRendering = false
         };
-        targetBar.Controls.Add(_lblTargetDb);
-        host.Controls.Add(targetBar, 0, 1);
-
-        // Se conserva como soporte interno del catálogo y ordenamiento.
-        _grid = CreateDatabaseGrid();
+        targetLayout.Controls.Add(_lblTargetTag, 0, 0);
+        targetLayout.Controls.Add(_lblTargetDb, 1, 0);
+        _targetBar.Controls.Add(targetLayout);
+        host.Controls.Add(_targetBar, 0, 1);
 
         return CardSection.CreateFill("Destino de la consulta", host, new Padding(0, 0, 0, 4));
     }
 
-    private DataGridView CreateDatabaseGrid()
+    private void PopulateDatabasePicker(string? preferredDatabase)
     {
-        var grid = new DataGridView
-        {
-            Dock = DockStyle.Fill,
-            ReadOnly = true,
-            AllowUserToAddRows = false,
-            AllowUserToDeleteRows = false,
-            SelectionMode = DataGridViewSelectionMode.FullRowSelect,
-            MultiSelect = false,
-            AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill,
-            Margin = new Padding(0)
-        };
-        UiTheme.StyleDataGrid(grid);
-        grid.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.None;
-        grid.RowTemplate.Height = UiTheme.GridRowHeight;
-        grid.RowTemplate.DefaultCellStyle.WrapMode = DataGridViewTriState.False;
-        grid.CellFormatting += Grid_CellFormatting;
-        grid.Paint += Grid_Paint_EmptyState;
-        grid.SortCompare += Grid_SortCompare;
-        grid.Sorted += (_, _) => PinManagerRowFirst();
-        grid.SelectionChanged += (_, _) =>
-        {
-            ApplySelectedDatabaseToSql();
-            UpdateTargetDatabaseLabel();
-            UpdateRunEnabled();
-        };
-        grid.ColumnHeadersDefaultCellStyle.WrapMode = DataGridViewTriState.False;
-
-        grid.Columns.Add(new DataGridViewTextBoxColumn
-        {
-            Name = "colTipo",
-            HeaderText = "Tipo",
-            ReadOnly = true,
-            FillWeight = 24,
-            MinimumWidth = 120,
-            SortMode = DataGridViewColumnSortMode.Programmatic
-        });
-        grid.Columns.Add(new DataGridViewTextBoxColumn
-        {
-            Name = "colNombre",
-            HeaderText = "Nombre",
-            ReadOnly = true,
-            FillWeight = 46,
-            MinimumWidth = 160,
-            SortMode = DataGridViewColumnSortMode.Programmatic
-        });
-        grid.Columns.Add(new DataGridViewTextBoxColumn
-        {
-            Name = "colDb",
-            HeaderText = "Base en SQL Server",
-            ReadOnly = true,
-            FillWeight = 30,
-            MinimumWidth = 120,
-            SortMode = DataGridViewColumnSortMode.Programmatic
-        });
-
-        return grid;
-    }
-
-    private void ScrollGridByWheel(MouseEventArgs e)
-    {
-        if (_grid.Rows.Count == 0)
-            return;
-
-        var lines = Math.Max(1, SystemInformation.MouseWheelScrollLines);
-        var step = e.Delta > 0 ? -lines : lines;
-        var idx = _grid.FirstDisplayedScrollingRowIndex;
-        if (idx < 0)
-            idx = 0;
-
-        var next = Math.Clamp(idx + step, 0, _grid.Rows.Count - 1);
-        try
-        {
-            _grid.FirstDisplayedScrollingRowIndex = next;
-        }
-        catch (ArgumentOutOfRangeException)
-        {
-            // filas ocultas / sin scroll
-        }
-    }
-
-    private void Grid_Paint_EmptyState(object? sender, PaintEventArgs e)
-    {
-        if (sender is not DataGridView grid || grid.Rows.Count > 0)
-            return;
-
-        var msg = AppSession.IsConnected
-            ? "No se encontraron bases para mostrar"
-            : "Conectá para ver las bases";
-
-        TextRenderer.DrawText(
-            e.Graphics, msg, UiTheme.UiFont(10.5f), grid.ClientRectangle, UiTheme.TextMuted,
-            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
-    }
-
-    private void Grid_CellFormatting(object? sender, DataGridViewCellFormattingEventArgs e)
-    {
-        if (sender is not DataGridView grid || e.RowIndex < 0 || e.ColumnIndex < 0)
-            return;
-
-        var colName = grid.Columns[e.ColumnIndex].Name;
-        if (colName == "colDb" && e.CellStyle is not null)
-            e.CellStyle.Font = UiTheme.UiFont(9.5f, FontStyle.Bold);
-    }
-
-    private void Grid_SortCompare(object? sender, DataGridViewSortCompareEventArgs e)
-    {
-        if (sender is not DataGridView grid)
-            return;
-
-        var rowA = grid.Rows[e.RowIndex1];
-        var rowB = grid.Rows[e.RowIndex2];
-        if (rowA.Tag is not ServerDatabaseRow a || rowB.Tag is not ServerDatabaseRow b)
-        {
-            e.SortResult = 0;
-            return;
-        }
-
-        var colName = grid.Columns[e.Column.Index].Name;
-        e.SortResult = colName switch
-        {
-            "colNombre" => string.Compare(a.GridNombre, b.GridNombre, StringComparison.CurrentCultureIgnoreCase),
-            "colTipo" => string.Compare(a.GridTipo, b.GridTipo, StringComparison.CurrentCultureIgnoreCase),
-            "colDb" => string.Compare(a.PhysicalName, b.PhysicalName, StringComparison.OrdinalIgnoreCase),
-            _ => BejermanDatabaseRules.CompareDatabaseDisplayOrder(a, b, ManagerDbName())
-        };
-        e.Handled = true;
-    }
-
-    private void PinManagerRowFirst()
-    {
-        if (_pinningManager)
-            return;
-
-        var mgr = ManagerDbName();
-        var mgrIndex = -1;
-        var firstVisibleIndex = -1;
-
-        for (var i = 0; i < _grid.Rows.Count; i++)
-        {
-            var gr = _grid.Rows[i];
-            if (gr.IsNewRow || !gr.Visible)
-                continue;
-
-            if (firstVisibleIndex < 0)
-                firstVisibleIndex = i;
-
-            if (gr.Tag is ServerDatabaseRow r && r.PhysicalName.Equals(mgr, StringComparison.OrdinalIgnoreCase))
-                mgrIndex = i;
-        }
-
-        if (mgrIndex < 0 || firstVisibleIndex < 0 || mgrIndex == firstVisibleIndex)
-            return;
-
-        _pinningManager = true;
-        try
-        {
-            var row = _grid.Rows[mgrIndex];
-            _grid.Rows.RemoveAt(mgrIndex);
-            if (mgrIndex < firstVisibleIndex)
-                firstVisibleIndex--;
-
-            _grid.Rows.Insert(firstVisibleIndex, row);
-        }
-        finally
-        {
-            _pinningManager = false;
-        }
-    }
-
-    private void PopulateEmpresaCombo()
-    {
-        _suspendEmpresaFilter = true;
-        try
-        {
-            _cmbEmpresa.Items.Clear();
-            _cmbEmpresa.Items.Add(new EmpresaOption(null, "Todas"));
-            var groups = _databaseRows
-                .Where(r => !string.IsNullOrEmpty(r.MatchedEmpCode))
-                .GroupBy(r => r.MatchedEmpCode!, StringComparer.OrdinalIgnoreCase)
-                .OrderBy(g => g.First().FriendlyName, StringComparer.CurrentCultureIgnoreCase);
-
-            foreach (var g in groups)
-            {
-                var raz = g.First().FriendlyName;
-                if (string.IsNullOrWhiteSpace(raz))
-                    raz = g.Key;
-                _cmbEmpresa.Items.Add(new EmpresaOption(g.Key, $"({g.Key}) — {raz}"));
-            }
-
-            _cmbEmpresa.SelectedIndex = 0;
-        }
-        finally
-        {
-            _suspendEmpresaFilter = false;
-        }
-
-        var maxText = 380;
-        if (_cmbEmpresa.Items.Count > 0)
-        {
-            using var g = _cmbEmpresa.CreateGraphics();
-            foreach (var item in _cmbEmpresa.Items)
-            {
-                var text = item?.ToString() ?? "";
-                var w = (int)Math.Ceiling(g.MeasureString(text, _cmbEmpresa.Font).Width) + 56;
-                if (w > maxText)
-                    maxText = w;
-            }
-        }
-
-        var comboWidth = Math.Max(380, Math.Min(maxText, 560));
-        _cmbEmpresa.DropDownWidth = Math.Max(480, comboWidth);
-
-        ApplyRowVisibilityFilter();
-    }
-
-    private void ApplyRowVisibilityFilter()
-    {
-        if (_cmbEmpresa.Items.Count == 0)
-            return;
-
-        var opt = _suspendEmpresaFilter ? null : _cmbEmpresa.SelectedItem as EmpresaOption;
-        var code = opt?.Code;
-        PopulateDatabaseCombo(code, GetSelectedDatabaseName());
-    }
-
-    private void PopulateDatabaseCombo(string? companyCode, string? preferredDatabase)
-    {
-        var options = _databaseRows
-            .Where(r => companyCode is null
-                || (r.MatchedEmpCode is not null
-                    && r.MatchedEmpCode.Equals(companyCode, StringComparison.OrdinalIgnoreCase)))
-            .Select(r => new DatabaseOption(r, FormatDatabaseOption(r)))
-            .ToList();
-
-        _cmbDatabase.BeginUpdate();
-        try
-        {
-            _cmbDatabase.Items.Clear();
-            foreach (var option in options)
-                _cmbDatabase.Items.Add(option);
-
-            var selectedIndex = options.FindIndex(o =>
-                !string.IsNullOrWhiteSpace(preferredDatabase)
-                && o.Row.PhysicalName.Equals(preferredDatabase, StringComparison.OrdinalIgnoreCase));
-            _cmbDatabase.SelectedIndex = selectedIndex >= 0
-                ? selectedIndex
-                : (_cmbDatabase.Items.Count > 0 ? 0 : -1);
-        }
-        finally
-        {
-            _cmbDatabase.EndUpdate();
-        }
-
-        var maxWidth = 480;
-        if (_cmbDatabase.Items.Count > 0)
-        {
-            using var graphics = _cmbDatabase.CreateGraphics();
-            foreach (var item in _cmbDatabase.Items)
-            {
-                var width = (int)Math.Ceiling(
-                    graphics.MeasureString(item?.ToString() ?? "", _cmbDatabase.Font).Width) + 56;
-                maxWidth = Math.Max(maxWidth, width);
-            }
-        }
-        _cmbDatabase.DropDownWidth = Math.Min(maxWidth, 760);
-        _cmbDatabase.Enabled = AppSession.IsConnected && !_running && _cmbDatabase.Items.Count > 0;
+        _picker.SetItems(_databaseRows.Select(r => new DatabasePickerItem(r)), preferredDatabase);
+        _picker.Enabled = AppSession.IsConnected && !_running && _picker.ItemCount > 0;
         UpdateTargetDatabaseLabel();
-    }
-
-    private static string FormatDatabaseOption(ServerDatabaseRow row)
-    {
-        var description = !string.IsNullOrWhiteSpace(row.GridNombre)
-            ? row.GridNombre
-            : row.FriendlyName;
-        var type = string.IsNullOrWhiteSpace(row.GridTipo) ? "" : row.GridTipo + " · ";
-        return string.IsNullOrWhiteSpace(description)
-            ? row.PhysicalName
-            : $"{type}{description}  [{row.PhysicalName}]";
-    }
-
-    private void EnsureGridSelection()
-    {
-        var empresaFiltered = (_cmbEmpresa.SelectedItem as EmpresaOption)?.Code is not null;
-        var mgr = ManagerDbName();
-
-        if (_grid.CurrentRow is { Visible: true, Tag: ServerDatabaseRow cur }
-            && !(empresaFiltered && cur.PhysicalName.Equals(mgr, StringComparison.OrdinalIgnoreCase)))
-        {
-            UpdateTargetDatabaseLabel();
-            return;
-        }
-
-        DataGridViewRow? preferred = null;
-        DataGridViewRow? fallback = null;
-        foreach (DataGridViewRow gr in _grid.Rows)
-        {
-            if (gr.IsNewRow || !gr.Visible || gr.Tag is not ServerDatabaseRow row)
-                continue;
-
-            fallback ??= gr;
-            var isMgr = row.PhysicalName.Equals(mgr, StringComparison.OrdinalIgnoreCase);
-            if (empresaFiltered && isMgr)
-                continue;
-
-            preferred = gr;
-            break;
-        }
-
-        var pick = preferred ?? fallback;
-        if (pick is null)
-        {
-            _grid.ClearSelection();
-            UpdateTargetDatabaseLabel();
-            return;
-        }
-
-        _grid.ClearSelection();
-        pick.Selected = true;
-        _grid.CurrentCell = pick.Cells[0];
-        UpdateTargetDatabaseLabel();
+        UpdateRunEnabled();
     }
 
     private void UpdateTargetDatabaseLabel()
     {
-        if (_lblTargetDb is null)
+        if (_lblTargetDb is null || _lblTargetTag is null || _targetBar is null)
             return;
 
         if (_bindManagerDatabase)
         {
-            var manager = ManagerDbName();
-            _lblTargetDb.Text = $"Base a ejecutar:  {manager}  ·  fija (MANAGER)";
-            _lblTargetDb.ForeColor = UiTheme.IncludeYesFg;
-            return;
+            _hasTarget = true;
+            ShowTargetTag("Manager", isManager: true);
+            _lblTargetDb.Text = $"{ManagerDbName()}  ·  fija para este script";
+            _lblTargetDb.ForeColor = UiTheme.PrimaryDark;
         }
-
-        if (_cmbDatabase.SelectedItem is DatabaseOption selected
-            && !string.IsNullOrWhiteSpace(selected.Row.PhysicalName))
+        else if (_picker?.Selected is { } selected)
         {
-            var row = selected.Row;
-            var detail = !string.IsNullOrWhiteSpace(row.GridNombre)
-                ? row.GridNombre
-                : row.FriendlyName;
-            _lblTargetDb.Text = string.IsNullOrWhiteSpace(detail)
-                || detail.Equals(row.PhysicalName, StringComparison.OrdinalIgnoreCase)
-                ? $"Base a ejecutar:  {row.PhysicalName}"
-                : $"Base a ejecutar:  {row.PhysicalName}  —  {detail}";
-            _lblTargetDb.ForeColor = UiTheme.IncludeYesFg;
+            _hasTarget = true;
+            ShowTargetTag(selected.Tag, selected.IsManager);
+            _lblTargetDb.Text = selected.ShowPhysical
+                ? $"{selected.Title}  ·  {selected.Physical}"
+                : selected.Title;
+            _lblTargetDb.ForeColor = UiTheme.PrimaryDark;
         }
         else
         {
-            _lblTargetDb.Text = "Base a ejecutar:  (ninguna seleccionada)";
+            _hasTarget = false;
+            _lblTargetTag.Visible = false;
+            _lblTargetDb.Text = "Todavía no elegiste la base: elegila arriba para poder ejecutar.";
             _lblTargetDb.ForeColor = UiTheme.TextMuted;
         }
+
+        _targetBar.Invalidate();
+    }
+
+    private void ShowTargetTag(string text, bool isManager)
+    {
+        _lblTargetTag.Visible = text.Length > 0;
+        _lblTargetTag.Text = text;
+        _lblTargetTag.BackColor = isManager ? UiTheme.Charcoal : Color.FromArgb(120, 120, 120);
     }
 
     private void ApplyManagerDatabaseToSql()
@@ -609,24 +425,6 @@ public sealed class QueryForm : Form
             _txtSql.Text = updated;
             _txtSql.SelectionStart = Math.Min(caret, _txtSql.TextLength);
         }
-    }
-
-    private void SelectGridRowByPhysicalName(string physicalName)
-    {
-        foreach (DataGridViewRow gr in _grid.Rows)
-        {
-            if (gr.IsNewRow || !gr.Visible || gr.Tag is not ServerDatabaseRow r)
-                continue;
-            if (!r.PhysicalName.Equals(physicalName, StringComparison.OrdinalIgnoreCase))
-                continue;
-
-            _grid.ClearSelection();
-            gr.Selected = true;
-            _grid.CurrentCell = gr.Cells[0];
-            return;
-        }
-
-        EnsureGridSelection();
     }
 
     private static string ManagerDbName(AppConfig config) =>
@@ -775,7 +573,7 @@ public sealed class QueryForm : Form
         toolbar.Controls.Add(_btnExplainScript, 1, 0);
         host.Controls.Add(toolbar, 0, 0);
 
-        _txtSql = new TextBox
+        var sqlBox = new SqlTextBox
         {
             Dock = DockStyle.Fill,
             Multiline = true,
@@ -783,15 +581,32 @@ public sealed class QueryForm : Form
             AcceptsReturn = true,
             WordWrap = false,
             ScrollBars = ScrollBars.Both,
-            BorderStyle = BorderStyle.FixedSingle,
+            BorderStyle = BorderStyle.None,
             BackColor = UiTheme.Surface,
             ForeColor = UiTheme.TextPrimary,
-            Font = new Font("Consolas", 9.75f),
+            Font = new Font("Consolas", 10f),
             Margin = new Padding(0),
             PlaceholderText = "Pegá aquí la query, o adjuntá un archivo .sql (SELECT, UPDATE, DELETE, etc.)…"
         };
-        _txtSql.TextChanged += (_, _) => UpdateRunEnabled();
-        host.Controls.Add(_txtSql, 0, 1);
+        _txtSql = sqlBox;
+        _txtSql.TextChanged += (_, _) =>
+        {
+            UpdateRunEnabled();
+            ScheduleAnalysisUpdate();
+        };
+
+        // Editor con numeración de líneas (el cuadro de texto va primero y la columna se acopla a la izquierda).
+        var gutter = new LineNumberGutter(sqlBox) { Dock = DockStyle.Left, Width = 44 };
+        sqlBox.ViewChanged += (_, _) =>
+        {
+            var w = gutter.DesiredWidth();
+            if (gutter.Width != w)
+                gutter.Width = w;
+        };
+        var editorHost = new Panel { Dock = DockStyle.Fill, BackColor = UiTheme.Surface, Margin = Padding.Empty };
+        editorHost.Controls.Add(sqlBox);
+        editorHost.Controls.Add(gutter);
+        host.Controls.Add(editorHost, 0, 1);
 
         return host;
     }
@@ -829,8 +644,8 @@ public sealed class QueryForm : Form
 
     private static Button MakeAiToolButton()
     {
-        var normal = Color.FromArgb(91, 74, 183);
-        var hover = Color.FromArgb(68, 54, 153);
+        var normal = UiTheme.Charcoal;
+        var hover = UiTheme.CharcoalDark;
         var button = new Button
         {
             Text = "IA · ¿Qué hace este script?",
@@ -876,8 +691,10 @@ public sealed class QueryForm : Form
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, "No se pudo leer el archivo:\r\n\r\n" + ex.Message, Text,
-                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(this,
+                UserMessageSpanish.FriendlyError("No se pudo leer el archivo.", ex,
+                    "Verificá que el archivo exista, que no esté abierto en otro programa y que sea de texto (.sql o .txt)."),
+                Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
     }
 
@@ -1237,7 +1054,7 @@ public sealed class QueryForm : Form
     /// </summary>
     private string? GetSelectedDatabaseName()
     {
-        return (_cmbDatabase.SelectedItem as DatabaseOption)?.Row.PhysicalName;
+        return _picker?.Selected?.Physical;
     }
 
     private void ApplySelectedDatabaseToSql()
@@ -1337,6 +1154,7 @@ public sealed class QueryForm : Form
         win.Controls.Add(big);
         win.Controls.Add(bottom);
         win.AcceptButton = ok;
+        UiTheme.PrepareDialog(win, 804, 561, 464, 282);
 
         if (win.ShowDialog(this) == DialogResult.OK)
             _txtSql.Text = big.Text;
@@ -1352,100 +1170,43 @@ public sealed class QueryForm : Form
             BackColor = UiTheme.AppBack,
             Margin = new Padding(0)
         };
-        host.RowStyles.Add(new RowStyle(SizeType.Absolute, 50f));
-        host.RowStyles.Add(new RowStyle(SizeType.Absolute, 26f));
+        host.RowStyles.Add(new RowStyle(SizeType.Absolute, 56f));
+        host.RowStyles.Add(new RowStyle(SizeType.Absolute, 80f));
 
-        _lblPercent = new Label
-        {
-            Text = "0 %",
-            Dock = DockStyle.Fill,
-            AutoSize = false,
-            TextAlign = ContentAlignment.MiddleRight,
-            ForeColor = UiTheme.TextMuted,
-            Font = UiTheme.UiFont(8.75f, FontStyle.Bold),
-            BackColor = Color.Transparent
-        };
-
-        _progress = new OrangeProgressBar
+        var actionHost = new Panel
         {
             Dock = DockStyle.Fill,
-            Minimum = 0,
-            Maximum = 100,
-            MaxBarHeight = 16,
-            Margin = new Padding(0, 4, 8, 3)
-        };
-
-        var actionRow = new TableLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            ColumnCount = 2,
-            RowCount = 1,
             BackColor = UiTheme.AppBack,
-            Padding = new Padding(0, 2, 0, 4),
-            Margin = Padding.Empty
+            Padding = new Padding(0, 6, 0, 6)
         };
-        actionRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 170f));
-        actionRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
-
         _btnRun = new RoundedActionButton
         {
             Text = "Ejecutar query",
             Enabled = false,
             AutoSize = false,
-            Dock = DockStyle.Fill,
-            MinimumSize = new Size(160, 42)
+            Dock = DockStyle.Left,
+            MinimumSize = new Size(170, 40)
         };
         UiTheme.StyleRestoreButton(_btnRun);
-        _btnRun.Margin = new Padding(0, 0, 10, 0);
+        _btnRun.Margin = new Padding(0);
         _btnRun.Click += async (_, _) => await RunQueryAsync().ConfigureAwait(true);
-        actionRow.Controls.Add(_btnRun, 0, 0);
+        actionHost.Controls.Add(_btnRun);
+        host.Controls.Add(actionHost, 0, 0);
 
-        _lblStatus = new Label
-        {
-            Text = "",
-            Dock = DockStyle.Fill,
-            AutoEllipsis = true,
-            Margin = new Padding(4, 0, 0, 0),
-            TextAlign = ContentAlignment.MiddleLeft,
-            ForeColor = UiTheme.TextMuted,
-            Font = UiTheme.UiFont(9.25f)
-        };
-        actionRow.Controls.Add(_lblStatus, 1, 0);
-
-        var progressRow = new TableLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            ColumnCount = 2,
-            RowCount = 1,
-            BackColor = UiTheme.AppBack,
-            Margin = Padding.Empty
-        };
-        progressRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
-        progressRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 48f));
-        progressRow.Controls.Add(_progress, 0, 0);
-        progressRow.Controls.Add(_lblPercent, 1, 0);
-
-        host.Controls.Add(actionRow, 0, 0);
-        host.Controls.Add(progressRow, 0, 1);
+        // Panel de progreso: estado arriba (paso, detalle, tiempo) y barra abajo.
+        var progPanel = UiTheme.CreateProgressPanel(out _progress, out _lblPercent, out _lblStatus);
+        progPanel.Dock = DockStyle.Fill;
+        host.Controls.Add(progPanel, 0, 1);
+        _progressSession = new ProgressSession(_progress, _lblPercent, _lblStatus);
 
         return host;
-    }
-
-    private void SetProgress(int percent, string detail)
-    {
-        var n = Math.Clamp(percent, 0, 100);
-        _progress.Value = n;
-        _lblPercent.Text = n + " %";
-        _lblStatus.ForeColor = UiTheme.TextMuted;
-        _lblStatus.Text = UiTheme.FormatProgressStatus(detail, n, _sw);
     }
 
     private async Task ApplySessionStateAsync()
     {
         UiTheme.SetConnectionStatusLabel(_lblConnStatus, AppSession.IsConnected, AppSession.ServerName);
         var connected = AppSession.IsConnected && !_running;
-        _cmbEmpresa.Enabled = connected;
-        _cmbDatabase.Enabled = connected && _cmbDatabase.Items.Count > 0;
+        _picker.Enabled = connected && _picker.ItemCount > 0;
         _txtSql.Enabled = connected;
         _btnExplainScript.Enabled = connected;
         UpdateRunEnabled();
@@ -1469,18 +1230,12 @@ public sealed class QueryForm : Form
             _databaseRows.Clear();
             _databaseRows.AddRange(rows);
 
-            _grid.Rows.Clear();
-            foreach (var row in rows)
-            {
-                var i = _grid.Rows.Add(row.GridTipo, row.GridNombre, row.PhysicalName);
-                _grid.Rows[i].Tag = row;
-            }
-
-            PopulateDatabaseCombo(companyCode: null, preferredDatabase: currentPhysical);
+            PopulateDatabasePicker(currentPhysical);
         }
         catch (Exception ex)
         {
-            _lblStatus.Text = "No se pudo listar las bases: " + ex.Message;
+            _lblStatus.Text = "No se pudo listar las bases. " +
+                (SqlErrorExplainer.TryExplain(ex, out var why) ? why.Reason : "Revisá la conexión al servidor.");
         }
     }
 
@@ -1665,8 +1420,8 @@ public sealed class QueryForm : Form
                 explanationBox.ForeColor = UiTheme.TextMuted;
                 explanationBox.Text =
                     "No se pudo obtener la explicación.\r\n\r\n" +
-                    ex.Message +
-                    "\r\n\r\nVerificá que la PC tenga acceso a internet.";
+                    "Verificá que la PC tenga acceso a internet y volvé a intentar.\r\n\r\n" +
+                    "Detalle técnico: " + UserMessageSpanish.ShortTechnical(ex);
             }
             finally
             {
@@ -1675,6 +1430,7 @@ public sealed class QueryForm : Form
             }
         };
 
+        UiTheme.PrepareDialog(dialog, 520, 360, 460, 300);
         dialog.ShowDialog(this);
     }
 
@@ -1717,11 +1473,8 @@ public sealed class QueryForm : Form
         SetRunning(true);
         _lblStatus.ForeColor = UiTheme.TextMuted;
         _lastBackupPath = null;
-        _sw.Restart();
         var totalSteps = doBackup ? 2 : 1;
-        SetProgress(0, doBackup
-            ? $"Paso 1/{totalSteps} · preparando backup de seguridad…"
-            : $"Paso 1/{totalSteps} · preparando ejecución…");
+        _progressSession.Begin(doBackup ? "Paso 1 de 2 · Backup de seguridad" : "Preparando");
 
         try
         {
@@ -1730,23 +1483,29 @@ public sealed class QueryForm : Form
                 var backupOk = await TryBackupBeforeAsync(database, totalSteps).ConfigureAwait(true);
                 if (!backupOk)
                 {
+                    _progressSession.Pause(); // la espera de la respuesta no es trabajo
                     var cont = MessageBox.Show(this,
                         "El backup de seguridad no se pudo completar.\r\n\r\n" +
                         "¿Querés ejecutar la query igual, SIN backup previo?",
                         Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
                     if (cont != DialogResult.Yes)
                     {
-                        SetProgress(0, "Cancelado: no se ejecutó la query (falló el backup previo).");
+                        _progressSession.Reset("Cancelado: no se ejecutó la query (falló el backup previo).");
                         _lblStatus.ForeColor = UiTheme.TextMuted;
                         return;
                     }
+
+                    _progressSession.Resume();
                 }
             }
 
-            SetProgress(doBackup ? 88 : 20,
-                $"Paso {totalSteps}/{totalSteps} · " + (useTransaction
-                    ? "ejecutando en transacción…"
-                    : "ejecutando consulta…"));
+            // No se puede saber cuánto tarda una query: barra indeterminada + tiempo transcurrido
+            // (en vez de un % inventado).
+            _progressSession.Update(
+                "exec",
+                doBackup ? "Paso 2 de 2 · Ejecutando la query" : "Ejecutando la query",
+                useTransaction ? "en transacción: si algo falla, no se aplica ningún cambio" : "",
+                0, 0, indeterminate: true);
 
             var result = await _runner.ExecuteAsync(
                 AppSession.ConnectionString,
@@ -1757,14 +1516,10 @@ public sealed class QueryForm : Form
                 null,
                 CancellationToken.None).ConfigureAwait(true);
 
-            _progress.Value = 100;
-            _lblPercent.Text = "100 %";
-
             var summary = BuildResultSummary(result);
             if (_lastBackupPath is not null && (!result.WasTransactional || result.Committed))
                 summary += "  ·  Backup previo en: " + BackupFolderText();
-            summary += "  ·  " + FormatElapsed();
-            _lblStatus.Text = summary;
+            _progressSession.Finish(summary);
             _lblStatus.ForeColor = (!result.WasTransactional || result.Committed)
                 ? UiTheme.IncludeYesFg
                 : UiTheme.TextMuted;
@@ -1781,38 +1536,65 @@ public sealed class QueryForm : Form
         }
         catch (Exception ex)
         {
-            SetProgress(0, "Error al ejecutar la query.");
+            _progressSession.Reset("Error al ejecutar la query.");
             _lblStatus.ForeColor = UiTheme.Danger;
-            _lblStatus.Text = "Error al ejecutar la query.";
+            HighlightFailedLine(ex);
             MessageBox.Show(this,
                 UserMessageSpanish.FriendlyError("La query no se pudo ejecutar. No se aplicó ningún cambio.", ex),
                 Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
         finally
         {
-            _sw.Stop();
+            if (_progressSession.IsRunning)
+                _progressSession.Reset();
             SetRunning(false);
+        }
+    }
+
+    /// <summary>Si el error trae la línea del script donde falló, la deja seleccionada en el editor.</summary>
+    private void HighlightFailedLine(Exception ex)
+    {
+        try
+        {
+            for (var cur = ex; cur is not null; cur = cur.InnerException)
+            {
+                if (cur.Data[QueryRunnerCoordinator.FailureLineKey] is not int line || line < 1)
+                    continue;
+
+                var index = line - 1;
+                if (index >= _txtSql.Lines.Length)
+                    return;
+
+                var start = _txtSql.GetFirstCharIndexFromLine(index);
+                if (start < 0)
+                    return;
+
+                _txtSql.Select(start, _txtSql.Lines[index].Length);
+                _txtSql.ScrollToCaret();
+                return;
+            }
+        }
+        catch
+        {
+            // marcar la línea es sólo una ayuda: si algo falla, el cartel igual muestra el error
         }
     }
 
     private DialogResult ShowBackupConfirmation(string database, bool warnDataLoss = false)
     {
-        var height = warnDataLoss ? 318 : 270;
+        // Tamaño lógico del área útil (@ 96 DPI); PrepareDialog lo ajusta al zoom del monitor donde se abre.
+        var height = warnDataLoss ? 332 : 284;
         using var dialog = new Form
         {
             Text = "ST2 · Confirmar ejecución",
             StartPosition = FormStartPosition.CenterParent,
             ClientSize = new Size(500, height),
-            MinimumSize = new Size(500, height),
-            MaximumSize = new Size(500, height),
             FormBorderStyle = FormBorderStyle.FixedDialog,
             MaximizeBox = false,
             MinimizeBox = false,
             ShowInTaskbar = false,
             BackColor = UiTheme.AppBack,
-            Font = UiTheme.UiFont(),
-            AutoScaleMode = AutoScaleMode.Dpi,
-            AutoScaleDimensions = new SizeF(96F, 96F)
+            Font = UiTheme.UiFont()
         };
 
         var root = new TableLayoutPanel
@@ -1824,12 +1606,12 @@ public sealed class QueryForm : Form
             BackColor = UiTheme.AppBack
         };
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 36f));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 52f));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 64f));   // «Base de datos destino» + nombre (2 líneas)
         if (warnDataLoss)
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 48f));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 52f));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 42f));
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 40f));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 44f));
 
         var row = 0;
         root.Controls.Add(new Label
@@ -1872,7 +1654,7 @@ public sealed class QueryForm : Form
             };
             warnPanel.Controls.Add(new Label
             {
-                Text = "Esta operación puede provocar pérdida de datos (REPAIR_ALLOW_DATA_LOSS).",
+                Text = "Esta operación puede provocar pérdida de datos.",
                 Dock = DockStyle.Fill,
                 TextAlign = ContentAlignment.MiddleLeft,
                 ForeColor = UiTheme.IncludeNoFg,
@@ -1946,6 +1728,7 @@ public sealed class QueryForm : Form
         dialog.AcceptButton = backupButton;
         dialog.CancelButton = cancelButton;
         dialog.Controls.Add(root);
+        UiTheme.PrepareDialog(dialog, 500, height);
         return dialog.ShowDialog(this);
     }
 
@@ -1993,7 +1776,6 @@ public sealed class QueryForm : Form
         }
     }
 
-    private string FormatElapsed() => "Tiempo: " + UiTheme.FormatDuration(_sw.Elapsed);
 
     private void ShowResultsWindow(
         QueryRunnerCoordinator.ExecutionResult result,
@@ -2129,7 +1911,7 @@ public sealed class QueryForm : Form
                     BackColor = UiTheme.Surface,
                     Padding = new Padding(4)
                 };
-                var grid = CreateResultGrid(table);
+                var grid = CreateResultGrid(table, this);
                 page.Controls.Add(grid);
                 tabs.TabPages.Add(page);
             }
@@ -2187,10 +1969,14 @@ public sealed class QueryForm : Form
         win.AcceptButton = closeButton;
         win.CancelButton = closeButton;
         win.Controls.Add(root);
+        if (hasTables)
+            UiTheme.PrepareDialog(win, 904, 621, 604, 401);
+        else
+            UiTheme.PrepareDialog(win, 624, 341, 504, 281);
         win.ShowDialog(this);
     }
 
-    private static DataGridView CreateResultGrid(DataTable table)
+    private static DataGridView CreateResultGrid(DataTable table, Control dpiSource)
     {
         var grid = new DataGridView
         {
@@ -2204,13 +1990,16 @@ public sealed class QueryForm : Form
             AutoGenerateColumns = true,
             AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.DisplayedCells,
             ClipboardCopyMode = DataGridViewClipboardCopyMode.EnableAlwaysIncludeHeaderText,
-            DataSource = table,
             Margin = Padding.Empty
         };
         UiTheme.StyleDataGrid(grid);
-        grid.RowTemplate.Height = 26;
         grid.DefaultCellStyle.Font = UiTheme.UiFont(9f);
         grid.AlternatingRowsDefaultCellStyle.Font = UiTheme.UiFont(9f);
+
+        // El alto de fila se fija ANTES de enlazar los datos: así no hace falta recorrer miles de filas
+        // y respeta el zoom del monitor donde se abre la ventana (con 26 px fijos se cortaban las letras a 125 %).
+        UiTheme.FitGridRowHeight(grid, dpiSource);
+        grid.DataSource = table;
         return grid;
     }
 
@@ -2240,8 +2029,7 @@ public sealed class QueryForm : Form
         _btnLoadSql.Enabled = idle;
         _btnFrequent.Enabled = idle;
         _txtSql.Enabled = idle;
-        _cmbEmpresa.Enabled = idle;
-        _cmbDatabase.Enabled = idle && _cmbDatabase.Items.Count > 0;
+        _picker.Enabled = idle && _picker.ItemCount > 0;
         Cursor = running ? Cursors.WaitCursor : Cursors.Default;
     }
 
@@ -2258,18 +2046,15 @@ public sealed class QueryForm : Form
                 new() { PhysicalName = database, FriendlyName = "" }
             };
 
-            var lastDetail = "generando .bak…";
             var log = new Progress<string>(_ => { });
             var prog = new Progress<BackupProgressUpdate>(u =>
-            {
-                if (!string.IsNullOrWhiteSpace(u.Status))
-                    lastDetail = u.Status;
-                // El backup ocupa el 85 % del progreso total; el 15 % restante es la ejecución.
-                var overall = (int)Math.Round(u.Percent * 0.85);
-                SetProgress(overall, $"Paso 1/{totalSteps} · backup de seguridad — {lastDetail}");
-            });
-
-            SetProgress(2, $"Paso 1/{totalSteps} · backup de seguridad de «{database}»…");
+                _progressSession.Update(
+                    stageKey: "bk:" + u.StageName,
+                    title: $"Paso 1 de {totalSteps} · Backup de seguridad · {u.StageName}",
+                    detail: u.Status,
+                    done: u.DoneUnits,
+                    total: u.TotalUnits,
+                    indeterminate: u.Indeterminate));
 
             var result = await _backup.RunBackupsAsync(
                 AppSession.ConnectionString,
@@ -2281,7 +2066,6 @@ public sealed class QueryForm : Form
                 includeTimeInName: true).ConfigureAwait(true);
 
             _lastBackupPath = result.ZipFilePath ?? result.OutputDirectory;
-            SetProgress(85, $"Paso 1/{totalSteps} · backup listo en: {BackupFolderText()}");
             return true;
         }
         catch (Exception ex)

@@ -46,7 +46,6 @@ internal sealed class ScheduleBackupForm : Form
             StringComparer.OrdinalIgnoreCase);
 
         Text = "Programar backups automáticos";
-        UiTheme.ApplyDpiAwareScaling(this);
         AppIcon.Apply(this);
         FormBorderStyle = FormBorderStyle.Sizable;
         MaximizeBox = true;
@@ -63,6 +62,8 @@ internal sealed class ScheduleBackupForm : Form
         LoadExistingProfile();
         RefreshStatus();
 
+        // Autoescalado por DPI DESPUÉS de crear los controles (ver comentario en HomeForm).
+        UiTheme.ApplyDpiAwareScaling(this);
         UiTheme.BindSubFormScreenSizing(this, preferredWidth: 620, preferredHeight: 740);
         Shown += (_, _) => RefreshWrapWidths();
         Resize += (_, _) => RefreshWrapWidths();

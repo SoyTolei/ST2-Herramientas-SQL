@@ -59,10 +59,25 @@ internal sealed class RoundedActionButton : Button
         Invalidate();
     }
 
+    /// <summary>
+    /// Primer fondo opaco hacia arriba. Si el padre es Transparent, rellenar con ese color dejaba
+    /// las esquinas redondeadas sin pintar (puntos negros alrededor del botón).
+    /// </summary>
+    private Color ResolveBackdropColor()
+    {
+        for (var p = Parent; p is not null; p = p.Parent)
+        {
+            if (p.BackColor.A == 255)
+                return p.BackColor;
+        }
+
+        return UiTheme.AppBack;
+    }
+
     protected override void OnPaint(PaintEventArgs pevent)
     {
         var g = pevent.Graphics;
-        var parentBg = Parent?.BackColor ?? UiTheme.AppBack;
+        var parentBg = ResolveBackdropColor();
         using (var clear = new SolidBrush(parentBg))
             g.FillRectangle(clear, ClientRectangle);
 

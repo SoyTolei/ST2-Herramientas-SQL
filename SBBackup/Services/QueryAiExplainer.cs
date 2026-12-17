@@ -268,14 +268,17 @@ public sealed class QueryAiExplainer : IDisposable
     }
 
     /// <summary>
-    /// Configuración de IA. Trae valores por defecto embebidos (para que funcione en cualquier PC
-    /// sin archivos extra) y, si existe un appsettings.local.json (junto al .exe o en %LocalAppData%\ST2),
+    /// Configuración de IA. La API key por defecto viene incrustada en el exe al compilar (desde un archivo
+    /// por usuario fuera del repositorio, ver <see cref="LocalSecrets"/>) para que funcione en cualquier PC
+    /// sin archivos extra; si existe un appsettings.local.json (junto al .exe o en %LocalAppData%\ST2),
     /// esos valores tienen prioridad para poder cambiar la key sin recompilar.
     /// </summary>
     private sealed class AiSettings
     {
         public string Endpoint { get; set; } = "https://api.groq.com/openai/v1/chat/completions";
-        public string ApiKey { get; set; } = "";
+        // La key no está en el código: sale de LocalSecrets (archivo por usuario incrustado al compilar,
+        // fuera del repositorio) y un appsettings.local.json puede pisarla.
+        public string ApiKey { get; set; } = LocalSecrets.AiApiKey;
         // Groq retiró llama-3.3-70b-versatile (ago-2026). Reemplazo recomendado:
         public string Model { get; set; } = "openai/gpt-oss-120b";
         public int TimeoutSeconds { get; set; } = 60;
